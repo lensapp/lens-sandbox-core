@@ -616,16 +616,16 @@ async fn a_re_signed_request_cannot_open_a_connection_upgrade() {
 /// A rule permitting read-only GraphQL on `/graphql`, as an AppSync policy
 /// would write it.
 fn appsync_query_rule() -> Vec<HttpRule> {
-    use crate::policy_schema::{GraphqlMatcher, GraphqlOperationTypeMatcher};
+    use crate::policy_schema::{GraphqlMatcher, GraphqlOperationTypeMatcher, GraphqlRule};
     vec![HttpRule {
         method: Some("POST".to_string()),
         path: Some("/graphql".to_string()),
-        graphql: Some(GraphqlMatcher {
+        graphql: Some(GraphqlRule::Operation(GraphqlMatcher {
             operation_type: GraphqlOperationTypeMatcher::Query,
             operation_name: None,
             fields: vec![],
             arguments: vec![],
-        }),
+        })),
         mcp: None,
         ..Default::default()
     }]

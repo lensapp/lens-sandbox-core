@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use ipnet::IpNet;
 
 pub use crate::policy_schema::{
-    GraphqlMatcher, HttpRequestMatch, HttpRule, McpMatcher, Scheme, Transport, Verdict,
+    GraphqlMatcher, GraphqlRule, HttpRequestMatch, HttpRule, McpMatcher, Scheme, Transport, Verdict,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,7 +117,7 @@ impl TryFrom<crate::policy_schema::RouteRule> for RouteRule {
             if let Some(mcp) = &rule.mcp {
                 validate_mcp(mcp, &raw.match_pattern)?;
             }
-            if let Some(graphql) = &rule.graphql {
+            if let Some(graphql) = rule.graphql.as_ref().and_then(GraphqlRule::operation) {
                 validate_graphql(graphql, &raw.match_pattern)?;
             }
         }
@@ -1273,7 +1273,9 @@ pub enum BodyMatcher<'a> {
 /// built by hand in a test. It answers with one of them rather than none: a rule
 /// that judged nothing would be the fail-open reading.
 pub fn body_matcher(rule: &HttpRule) -> Option<BodyMatcher<'_>> {
-    match (&rule.graphql, &rule.mcp) {
+    // A refused call's root-field pattern is refused on every line this reads.
+    let graphql = rule.graphql.as_ref().and_then(GraphqlRule::operation);
+    match (graphql, &rule.mcp) {
         (Some(graphql), None) => Some(BodyMatcher::Graphql(graphql)),
         (None, Some(mcp)) => Some(BodyMatcher::Mcp(mcp)),
         (Some(graphql), Some(_)) => Some(BodyMatcher::Graphql(graphql)),
@@ -1472,12 +1474,14 @@ mod tests {
         HttpRule {
             method: Some(method.to_string()),
             path: Some(path.to_string()),
-            graphql: Some(crate::policy_schema::GraphqlMatcher {
-                operation_type: crate::policy_schema::GraphqlOperationTypeMatcher::Query,
-                operation_name: None,
-                fields: fields.iter().map(ToString::to_string).collect(),
-                arguments: vec![],
-            }),
+            graphql: Some(crate::policy_schema::GraphqlRule::Operation(
+                crate::policy_schema::GraphqlMatcher {
+                    operation_type: crate::policy_schema::GraphqlOperationTypeMatcher::Query,
+                    operation_name: None,
+                    fields: fields.iter().map(ToString::to_string).collect(),
+                    arguments: vec![],
+                },
+            )),
             mcp: None,
             ..Default::default()
         }
@@ -1657,6 +1661,7 @@ mod tests {
         let matcher = routes[0].http_rules[0]
             .graphql
             .as_ref()
+            .and_then(GraphqlRule::operation)
             .expect("matcher parsed");
         assert_eq!(matcher.arguments[0].field, "repository");
         assert_eq!(matcher.arguments[0].pointer, "/owner");
@@ -1893,6 +1898,7 @@ mod tests {
         let matcher = routes[0].http_rules[0]
             .graphql
             .as_ref()
+            .and_then(GraphqlRule::operation)
             .expect("matcher parsed");
         assert_eq!(
             matcher.operation_type,
@@ -2119,6 +2125,10 @@ mod tests {
             (
                 r#"{"verdict": "ask", "rules": [{"path": "/", "ignoreCase": true}]}"#,
                 "ignoreCase on an ask line",
+            ),
+            (
+                r#"{"verdict": "allow", "rules": [{"graphql": "mutation.*"}]}"#,
+                "a refused call's root-field pattern on an allow line",
             ),
         ] {
             let mut route: serde_json::Value = serde_json::from_str(route).unwrap();

@@ -12,7 +12,7 @@
 //! reading could slip past would refuse nothing. The request itself goes
 //! upstream unchanged.
 
-use crate::routing::{HttpRule, RouteRule, Scheme, Verdict, glob_matches};
+use crate::routing::{GraphqlRule, HttpRule, RouteRule, Scheme, Verdict, glob_matches};
 
 /// Whether `rule` is a refused-calls route rather than one that decides its
 /// destination.
@@ -59,6 +59,11 @@ pub(crate) fn check_not_refused_call_line(line: &HttpRule, pattern: &str) -> Res
     if line.headers.is_some() || line.query.is_some() || line.ignore_case {
         return Err(format!(
             "an HTTP rule on {pattern} sets headers, query or ignoreCase, which only a deny rule's refused calls read for now"
+        ));
+    }
+    if let Some(GraphqlRule::RootFields(_)) = &line.graphql {
+        return Err(format!(
+            "an HTTP rule on {pattern} sets graphql to a string, which only a deny rule's refused calls read; an allow line names its operations with an object"
         ));
     }
     Ok(())

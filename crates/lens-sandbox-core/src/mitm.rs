@@ -5356,12 +5356,14 @@ mod tests {
         vec![HttpRule {
             method: Some("POST".to_string()),
             path: Some("/graphql".to_string()),
-            graphql: Some(crate::policy_schema::GraphqlMatcher {
-                operation_type: crate::policy_schema::GraphqlOperationTypeMatcher::Query,
-                operation_name: None,
-                fields: vec!["viewer".to_string(), "repository".to_string()],
-                arguments: vec![],
-            }),
+            graphql: Some(crate::policy_schema::GraphqlRule::Operation(
+                crate::policy_schema::GraphqlMatcher {
+                    operation_type: crate::policy_schema::GraphqlOperationTypeMatcher::Query,
+                    operation_name: None,
+                    fields: vec!["viewer".to_string(), "repository".to_string()],
+                    arguments: vec![],
+                },
+            )),
             mcp: None,
             ..Default::default()
         }]
@@ -5426,16 +5428,18 @@ mod tests {
         vec![HttpRule {
             method: Some("POST".to_string()),
             path: Some("/graphql".to_string()),
-            graphql: Some(crate::policy_schema::GraphqlMatcher {
-                operation_type: crate::policy_schema::GraphqlOperationTypeMatcher::Query,
-                operation_name: None,
-                fields: vec!["repository".to_string(), "rateLimit".to_string()],
-                arguments: vec![crate::policy_schema::GraphqlArgumentMatch {
-                    field: "repository".to_string(),
-                    pointer: "/owner".to_string(),
-                    glob: "acme".to_string(),
-                }],
-            }),
+            graphql: Some(crate::policy_schema::GraphqlRule::Operation(
+                crate::policy_schema::GraphqlMatcher {
+                    operation_type: crate::policy_schema::GraphqlOperationTypeMatcher::Query,
+                    operation_name: None,
+                    fields: vec!["repository".to_string(), "rateLimit".to_string()],
+                    arguments: vec![crate::policy_schema::GraphqlArgumentMatch {
+                        field: "repository".to_string(),
+                        pointer: "/owner".to_string(),
+                        glob: "acme".to_string(),
+                    }],
+                },
+            )),
             mcp: None,
             ..Default::default()
         }]
@@ -5578,12 +5582,14 @@ mod tests {
         vec![HttpRule {
             method: Some("GET".to_string()),
             path: Some("/graphql".to_string()),
-            graphql: Some(crate::policy_schema::GraphqlMatcher {
-                operation_type: crate::policy_schema::GraphqlOperationTypeMatcher::Query,
-                operation_name: None,
-                fields: vec!["viewer".to_string()],
-                arguments: vec![],
-            }),
+            graphql: Some(crate::policy_schema::GraphqlRule::Operation(
+                crate::policy_schema::GraphqlMatcher {
+                    operation_type: crate::policy_schema::GraphqlOperationTypeMatcher::Query,
+                    operation_name: None,
+                    fields: vec!["viewer".to_string()],
+                    arguments: vec![],
+                },
+            )),
             mcp: None,
             ..Default::default()
         }]
@@ -5926,7 +5932,7 @@ mod tests {
         let rules = vec![HttpRule {
             method: Some("GET".to_string()),
             path: Some("/graphql".to_string()),
-            graphql: Some(graphql_subscription_rule()),
+            graphql: Some(graphql_subscription_rule().into()),
             mcp: None,
             ..Default::default()
         }];
@@ -5961,12 +5967,14 @@ mod tests {
         let rules = vec![HttpRule {
             method: None,
             path: Some("/graphql".to_string()),
-            graphql: Some(crate::policy_schema::GraphqlMatcher {
-                operation_type: crate::policy_schema::GraphqlOperationTypeMatcher::Query,
-                operation_name: None,
-                fields: vec!["viewer".to_string()],
-                arguments: vec![],
-            }),
+            graphql: Some(crate::policy_schema::GraphqlRule::Operation(
+                crate::policy_schema::GraphqlMatcher {
+                    operation_type: crate::policy_schema::GraphqlOperationTypeMatcher::Query,
+                    operation_name: None,
+                    fields: vec!["viewer".to_string()],
+                    arguments: vec![],
+                },
+            )),
             mcp: None,
             ..Default::default()
         }];
@@ -5993,19 +6001,21 @@ mod tests {
             HttpRule {
                 method: Some("GET".to_string()),
                 path: Some(format!("/graphql/{placeholder}")),
-                graphql: Some(graphql_subscription_rule()),
+                graphql: Some(graphql_subscription_rule().into()),
                 mcp: None,
                 ..Default::default()
             },
             HttpRule {
                 method: Some("GET".to_string()),
                 path: Some("/graphql/real-token".to_string()),
-                graphql: Some(crate::policy_schema::GraphqlMatcher {
-                    operation_type: crate::policy_schema::GraphqlOperationTypeMatcher::Query,
-                    operation_name: None,
-                    fields: vec![],
-                    arguments: vec![],
-                }),
+                graphql: Some(crate::policy_schema::GraphqlRule::Operation(
+                    crate::policy_schema::GraphqlMatcher {
+                        operation_type: crate::policy_schema::GraphqlOperationTypeMatcher::Query,
+                        operation_name: None,
+                        fields: vec![],
+                        arguments: vec![],
+                    },
+                )),
                 mcp: None,
                 ..Default::default()
             },
@@ -6053,7 +6063,7 @@ mod tests {
         let rules = vec![HttpRule {
             method: Some("GET".to_string()),
             path: Some("/graphql".to_string()),
-            graphql: Some(graphql_subscription_rule()),
+            graphql: Some(graphql_subscription_rule().into()),
             mcp: None,
             ..Default::default()
         }];
