@@ -36,6 +36,8 @@ pub struct RouteRule {
     pub refusal: Option<crate::policy_schema::Refusal>,
 }
 
+/// In the raw tables (`egress.tcp`), `Domain` and `Cidr` are the explicit
+/// any-port forms `host:*` and `cidr:*`; a portless pattern never reaches them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RouteMatcher {
     Domain(String),
@@ -241,13 +243,17 @@ pub(crate) fn overlapping_http_rules<'a>(
 ) -> Vec<(&'a RouteMatcher, &'a RouteMatcher)> {
     let mut overlaps = Vec::new();
     for raw in raw_egress.iter().filter(|r| r.verdict != Verdict::Deny) {
-        let RouteMatcher::HostPort(host, port) = &raw.matcher else {
-            continue;
+        let (host, port) = match &raw.matcher {
+            RouteMatcher::HostPort(host, port) => (host, Some(*port)),
+            RouteMatcher::Domain(host) => (host, None),
+            RouteMatcher::Cidr(_) | RouteMatcher::CidrPort(_, _) => continue,
         };
         for route in routes {
             let covers = match &route.matcher {
                 RouteMatcher::Domain(pattern) => patterns_overlap(pattern, host),
-                RouteMatcher::HostPort(pattern, p) => p == port && patterns_overlap(pattern, host),
+                RouteMatcher::HostPort(pattern, p) => {
+                    port.is_none_or(|port| *p == port) && patterns_overlap(pattern, host)
+                }
                 RouteMatcher::Cidr(_) | RouteMatcher::CidrPort(_, _) => false,
             };
             if covers {
@@ -266,12 +272,15 @@ pub(crate) fn overlapping_http_rules<'a>(
 /// `CidrPort` matches the resolved dst IP directly; `HostPort` matches only a
 /// dst IP that a live DNS pin bound to a name the rule covers.
 ///
-/// Every rule MUST carry a port, so only the port-scoped matchers survive here.
-/// A raw connection is spliced opaquely, so a portless "any port to this
-/// host/subnet" grant is a broad hole. Rejecting one fails the whole policy
-/// closed, which is the point: a rule that can never match is worse than no rule
-/// at all, because a dead *deny* fails open. That is the standard every shape
-/// below is held to.
+/// Every rule MUST carry a port: a number, or `*` for every port. A raw
+/// connection is spliced opaquely, so "any port to this host/subnet" is a broad
+/// grant that must be written on purpose as `host:*` or `cidr:*` (parsed as
+/// `Domain` / `Cidr`), never reached by leaving the port off. A portless
+/// pattern fails the whole policy closed, which is the point: a rule that can
+/// never match is worse than no rule at all, because a dead *deny* fails open.
+/// That is the standard every shape below is held to. Rules rank by position
+/// alone, so a `host:443` rule decides that port only when it comes before
+/// `host:*`.
 ///
 /// An IP-literal `HostPort` (`10.0.0.5:5432`) is normalized to `CidrPort` so it
 /// stays a direct IP match rather than a hostname rule: the discriminator is
@@ -285,7 +294,7 @@ pub fn parse_tcp_egress(json: &serde_json::Value) -> Result<Vec<RouteRule>, Stri
 
 /// Parse the `egress.udp` list, under the rules [`parse_tcp_egress`] documents —
 /// one ordered list, a mandatory port, IP literals normalized to `CidrPort`. Port
-/// 53 is refused here and accepted there; see
+/// 53 and the any-port `:*` are refused here and accepted there; see
 /// [`UdpEgressRule::match_pattern`](crate::policy_schema::UdpEgressRule::match_pattern).
 pub fn parse_udp_egress(json: &serde_json::Value) -> Result<Vec<RouteRule>, String> {
     parse_port_scoped_egress(json, PortScopedTable::Udp)
@@ -335,35 +344,18 @@ fn parse_port_scoped_egress(
     for v in arr {
         let raw: PortScopedRule = serde_json::from_value(v.clone())
             .map_err(|e| format!("invalid {} rule: {e}", table.label()))?;
-        let matcher = normalize_ip_literal(parse_matcher(&raw.match_pattern)?);
-        // Port 0 joins the portless patterns in being rejected: no connection
-        // can target it, so the rule would resolve and pin at DNS yet never
-        // match a real connect.
-        let port = match matcher {
-            RouteMatcher::CidrPort(_, 0) | RouteMatcher::HostPort(_, 0) => {
+        let matcher = match any_port_matcher(&raw.match_pattern) {
+            Some(_) if table == PortScopedTable::Udp => {
                 return Err(format!(
-                    "{} rule \"{}\": port 0 is not a valid destination port",
+                    "{} rule \"{}\": every port \":*\" is accepted only by egress.tcp",
                     table.label(),
                     raw.match_pattern
                 ));
             }
-            RouteMatcher::CidrPort(_, port) | RouteMatcher::HostPort(_, port) => port,
-            RouteMatcher::Cidr(_) | RouteMatcher::Domain(_) => {
-                return Err(format!(
-                    "{} rule \"{}\" must specify a port, e.g. \"host:443\" or \"10.0.0.0/24:443\"",
-                    table.label(),
-                    raw.match_pattern
-                ));
-            }
+            Some(any_port) => any_port
+                .map_err(|e| format!("{} rule \"{}\": {e}", table.label(), raw.match_pattern))?,
+            None => port_scoped_matcher(&raw.match_pattern, table)?,
         };
-        if table == PortScopedTable::Udp && port == DNS_PORT {
-            return Err(format!(
-                "{} rule \"{}\": port {port} is served by the sandbox DNS stub, so this rule \
-                 could never match",
-                table.label(),
-                raw.match_pattern
-            ));
-        }
         let binaries = raw.binaries.map(parse_binaries).transpose()?;
         out.push(RouteRule {
             matcher,
@@ -379,6 +371,72 @@ fn parse_port_scoped_egress(
         });
     }
     Ok(out)
+}
+
+/// A numbered-port raw rule's matcher, `CidrPort` or `HostPort`.
+fn port_scoped_matcher(pattern: &str, table: PortScopedTable) -> Result<RouteMatcher, String> {
+    let matcher = normalize_ip_literal(parse_matcher(pattern)?);
+    // Port 0 joins the portless patterns in being rejected: no connection can
+    // target it, so the rule would resolve and pin at DNS yet never match a
+    // real connect.
+    let port = match matcher {
+        RouteMatcher::CidrPort(_, 0) | RouteMatcher::HostPort(_, 0) => {
+            return Err(format!(
+                "{} rule \"{pattern}\": port 0 is not a valid destination port",
+                table.label()
+            ));
+        }
+        RouteMatcher::CidrPort(_, port) | RouteMatcher::HostPort(_, port) => port,
+        RouteMatcher::Cidr(_) | RouteMatcher::Domain(_) => {
+            return Err(format!(
+                "{} rule \"{pattern}\" must specify a port, e.g. \"host:443\" or \
+                 \"10.0.0.0/24:443\", or \"host:*\" for every port",
+                table.label()
+            ));
+        }
+    };
+    if table == PortScopedTable::Udp && port == DNS_PORT {
+        return Err(format!(
+            "{} rule \"{pattern}\": port {port} is served by the sandbox DNS stub, so this rule \
+             could never match",
+            table.label()
+        ));
+    }
+    Ok(matcher)
+}
+
+/// The port that stands for every port in a raw rule.
+const ANY_PORT_SUFFIX: &str = ":*";
+
+/// The matcher of an any-port raw rule (`host:*`, `cidr:*`, `[v6]:*`), or `None`
+/// when `pattern` does not end in `:*`. An address or CIDR becomes `Cidr`,
+/// canonicalized as [`normalize_ip_literal`] does; a name becomes `Domain`.
+fn any_port_matcher(pattern: &str) -> Option<Result<RouteMatcher, String>> {
+    let host = pattern.strip_suffix(ANY_PORT_SUFFIX)?;
+    Some(if let Some(bracketed) = host.strip_prefix('[') {
+        bracketed
+            .strip_suffix(']')
+            .and_then(any_port_address)
+            .ok_or_else(|| "invalid bracketed address".to_string())
+    } else if host.is_empty() {
+        Err("names no host; \"*:*\" is every host".to_string())
+    } else if host.contains(':') {
+        Err("ambiguous IPv6 address without brackets; use [addr]:*".to_string())
+    } else {
+        Ok(any_port_address(host)
+            .unwrap_or_else(|| RouteMatcher::Domain(host.to_ascii_lowercase())))
+    })
+}
+
+fn any_port_address(host: &str) -> Option<RouteMatcher> {
+    host.parse::<IpNet>()
+        .ok()
+        .or_else(|| {
+            host.parse::<std::net::IpAddr>()
+                .ok()
+                .map(|ip| IpNet::from(ip.to_canonical()))
+        })
+        .map(RouteMatcher::Cidr)
 }
 
 /// Fold an IP-literal `HostPort` into the equivalent single-address `CidrPort`
@@ -728,10 +786,11 @@ pub struct RawMatch<'a> {
 /// `egress.tcp` and `egress.udp` alike: the caller supplies the table, and the
 /// rules mean the same thing in both.
 ///
-/// Only the port-scoped matchers occur here — [`parse_tcp_egress`] rejects the
-/// portless ones, so an any-port raw grant cannot exist. `CidrPort` matches the
-/// destination IP, canonicalized so an IPv4-mapped IPv6 literal cannot slip past
-/// a v4 CIDR; `HostPort` matches any name the destination is known by. Raw rules
+/// [`parse_tcp_egress`] rejects a portless pattern, so `Cidr` and `Domain` here
+/// are the explicit any-port forms `cidr:*` and `host:*`. `CidrPort` and `Cidr`
+/// match the destination IP, canonicalized so an IPv4-mapped IPv6 literal cannot
+/// slip past a v4 CIDR; `HostPort` and `Domain` match any name the destination
+/// is known by. Raw rules
 /// carry no scheme, so there is no scheme filter here. Binary
 /// scoping and the no-reopen guard run through the same [`caller_admits_rule`]
 /// helper as [`find_matching_route`], so first-match / deny / binary semantics
@@ -758,9 +817,13 @@ pub fn find_matching_raw_egress<'a>(
                     .flatten();
                 matched_name.is_some()
             }
-            // Rejected at parse time: a portless raw grant is exactly what the
-            // port requirement exists to forbid, so there is nothing to match.
-            RouteMatcher::Cidr(_) | RouteMatcher::Domain(_) => false,
+            RouteMatcher::Cidr(cidr) => target
+                .ip
+                .is_some_and(|ip| cidr.contains(&ip.to_canonical())),
+            RouteMatcher::Domain(pattern_host) => {
+                matched_name = target.matching_name(|n| domain_matches(pattern_host, n));
+                matched_name.is_some()
+            }
         };
         if !matched {
             continue;
@@ -2306,17 +2369,178 @@ mod tests {
 
     #[test]
     fn parse_tcp_egress_rejects_a_portless_pattern() {
-        // A raw connection is spliced opaquely, so a portless "any port" grant
-        // is too broad — and a bare IP literal would silently never match. Every
-        // portless form is rejected, failing the policy closed.
+        // A raw connection is spliced opaquely, so "any port" must be written
+        // as `:*` on purpose, never reached by leaving the port off. Every
+        // portless form is rejected, failing the policy closed, and the error
+        // names the deliberate spelling.
         for pattern in ["10.20.5.10", "10.20.0.0/16", "db.internal", "*.example.com"] {
             let json = format!(r#"[{{"match": "{pattern}", "verdict": "allow"}}]"#);
             let err = parse_tcp(&json).expect_err("portless pattern must be rejected");
             assert!(
-                err.contains("must specify a port"),
+                err.contains("must specify a port") && err.contains("\"host:*\""),
                 "unexpected error for {pattern:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn parse_tcp_egress_reads_an_explicit_any_port() {
+        // `:*` is the any-port form: a name keeps matching by name, an address
+        // or CIDR by address, exactly as their port-scoped forms do.
+        for (pattern, expected) in [
+            ("*:*", RouteMatcher::Domain("*".to_string())),
+            (
+                "DB.Internal:*",
+                RouteMatcher::Domain("db.internal".to_string()),
+            ),
+            (
+                "*.example.com:*",
+                RouteMatcher::Domain("*.example.com".to_string()),
+            ),
+            (
+                "0.0.0.0/0:*",
+                RouteMatcher::Cidr("0.0.0.0/0".parse().unwrap()),
+            ),
+            (
+                "10.0.0.5:*",
+                RouteMatcher::Cidr("10.0.0.5/32".parse().unwrap()),
+            ),
+            ("[::/0]:*", RouteMatcher::Cidr("::/0".parse().unwrap())),
+            ("[::1]:*", RouteMatcher::Cidr("::1/128".parse().unwrap())),
+            (
+                "[::ffff:10.0.0.5]:*",
+                RouteMatcher::Cidr("10.0.0.5/32".parse().unwrap()),
+            ),
+        ] {
+            let rule = hostname_rule(pattern, Verdict::Allow);
+            assert_eq!(rule.matcher, expected, "{pattern}");
+            assert_eq!(rule.transport, Transport::Direct, "{pattern}");
+        }
+    }
+
+    #[test]
+    fn parse_tcp_egress_rejects_a_malformed_any_port() {
+        for (pattern, expected) in [
+            (":*", "names no host"),
+            ("::/0:*", "use [addr]:*"),
+            ("[not-an-address]:*", "invalid bracketed address"),
+        ] {
+            let json = format!(r#"[{{"match": "{pattern}", "verdict": "allow"}}]"#);
+            let err = parse_tcp(&json).expect_err("malformed any-port must be rejected");
+            assert!(
+                err.contains(expected),
+                "unexpected error for {pattern:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_udp_egress_refuses_an_any_port() {
+        // A datagram rule stays port-scoped; only the tcp table splices any port.
+        let err = parse_udp(r#"[{"match": "0.0.0.0/0:*", "verdict": "allow"}]"#)
+            .expect_err("udp any-port must be rejected");
+        assert!(
+            err.starts_with("egress.udp rule") && err.contains("only by egress.tcp"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn an_any_port_cidr_matches_every_port_of_its_addresses_only() {
+        let rules = vec![hostname_rule("10.0.0.0/8:*", Verdict::Allow)];
+        for port in [1, 22, 443, 5432, 65535] {
+            assert!(
+                matches!(
+                    find_matching_raw_egress(&rules, RawTarget::at("10.1.2.3", &[]), port, None)
+                        .outcome,
+                    RouteOutcome::Matched(_)
+                ),
+                "port {port} must match"
+            );
+        }
+        assert!(matches!(
+            find_matching_raw_egress(&rules, RawTarget::at("::ffff:10.1.2.3", &[]), 22, None)
+                .outcome,
+            RouteOutcome::Matched(_)
+        ));
+        assert!(matches!(
+            find_matching_raw_egress(&rules, RawTarget::at("192.0.2.1", &[]), 22, None).outcome,
+            RouteOutcome::NoMatch { .. }
+        ));
+    }
+
+    #[test]
+    fn an_any_port_name_matches_every_port_by_name_or_pin_only() {
+        let rules = vec![hostname_rule("*.internal:*", Verdict::Allow)];
+        let found = find_matching_raw_egress(&rules, RawTarget::at("db.internal", &[]), 2222, None);
+        assert!(matches!(found.outcome, RouteOutcome::Matched(_)));
+        assert_eq!(found.matched_name, Some("db.internal"));
+        let pinned = ["db.internal"];
+        let found =
+            find_matching_raw_egress(&rules, RawTarget::at("10.0.0.5", &pinned), 8443, None);
+        assert_eq!(found.matched_name, Some("db.internal"));
+        // An address is never a name: without a pin the name rule cannot bind it.
+        let catch_all = vec![hostname_rule("*:*", Verdict::Allow)];
+        assert!(matches!(
+            find_matching_raw_egress(&catch_all, RawTarget::at("10.0.0.5", &[]), 22, None).outcome,
+            RouteOutcome::NoMatch { .. }
+        ));
+    }
+
+    #[test]
+    fn an_any_port_rule_takes_its_place_in_policy_order() {
+        // Raw rules rank by position, never by how specific a port is: a
+        // `host:443` rule before `host:*` decides 443, and after it is shadowed.
+        let verdict = |rules: &[RouteRule], port| match find_matching_raw_egress(
+            rules,
+            RawTarget::at("db.internal", &[]),
+            port,
+            None,
+        )
+        .outcome
+        {
+            RouteOutcome::Matched(rule) => rule.verdict,
+            other => panic!("expected a match on {port}; got {other:?}"),
+        };
+        let specific_first = vec![
+            hostname_rule("db.internal:443", Verdict::Deny),
+            hostname_rule("db.internal:*", Verdict::Allow),
+        ];
+        assert_eq!(verdict(&specific_first, 443), Verdict::Deny);
+        assert_eq!(verdict(&specific_first, 22), Verdict::Allow);
+        let any_first = vec![
+            hostname_rule("db.internal:*", Verdict::Allow),
+            hostname_rule("db.internal:443", Verdict::Deny),
+        ];
+        assert_eq!(verdict(&any_first, 443), Verdict::Allow);
+    }
+
+    #[test]
+    fn an_any_port_name_rule_gates_its_lookup_for_every_port() {
+        let rules = vec![hostname_rule("*.internal:*", Verdict::Allow)];
+        assert_eq!(
+            hostname_match_for_caller(&rules, "db.internal", None, PortScope::PerPort),
+            HostnameMatch::Allowed
+        );
+        let rules = vec![
+            hostname_rule("db.internal:*", Verdict::Deny),
+            hostname_rule("db.internal:5432", Verdict::Allow),
+        ];
+        assert_eq!(
+            hostname_match_for_caller(&rules, "db.internal", None, PortScope::PerPort),
+            HostnameMatch::Denied,
+            "an any-port deny rules out every port, so no later allow survives"
+        );
+    }
+
+    #[test]
+    fn an_any_port_tcp_allow_shadows_an_http_rule_on_any_port() {
+        let tcp = vec![hostname_rule("db.internal:*", Verdict::Allow)];
+        let http = routes_from(
+            r#"[{"match": "db.internal", "verdict": "allow", "transport": "direct"},
+                {"match": "db.internal:8443", "verdict": "allow", "transport": "direct"}]"#,
+        );
+        assert_eq!(overlapping_http_rules(&tcp, &http).len(), 2);
     }
 
     #[test]

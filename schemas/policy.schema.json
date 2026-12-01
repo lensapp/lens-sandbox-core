@@ -992,7 +992,7 @@
           ]
         },
         "match": {
-          "description": "Destination as `ip:port`, `cidr:port`, or `hostname:port` (e.g.\n`10.20.5.10:6379`, `10.20.0.0/24:5432`, `[2001:db8::/32]:5432`,\n`db.internal:5432`). A port is **required** — a raw connection is spliced\nopaquely with no inspection, so a portless \"any port\" grant would be too\nbroad; a pattern without a port is rejected and fails the policy closed.\n\nIP/CIDR patterns match the resolved destination directly at connect\ntime. Hostname patterns can only match via DNS forward-pinning: the DNS\nstub permits the lookup for a matching hostname rule, then pins the\nresolved A-record IPs so the raw TCP layer admits the follow-up\nconnection. A hostname rule is self-sufficient — it gates its own DNS\nlookup, so no paired [`http`](Egress::http) rule is required.",
+          "description": "Destination as `ip:port`, `cidr:port`, or `hostname:port` (e.g.\n`10.20.5.10:6379`, `10.20.0.0/24:5432`, `[2001:db8::/32]:5432`,\n`db.internal:5432`). A port is **required** — a raw connection is spliced\nopaquely with no inspection, so a pattern without a port is rejected and\nfails the policy closed. Every port is written on purpose as `*`:\n`*:*`, `db.internal:*`, `0.0.0.0/0:*`, `[::/0]:*` (an IPv6 address or\nCIDR is bracketed, as with a numbered port).\n\nRules are first-match in list order, whatever their port: a\n`db.internal:443` rule decides port 443 only when it comes before\n`db.internal:*`. No rule reaches an instance metadata or link-local\naddress, any-port rules included.\n\nIP/CIDR patterns match the resolved destination directly at connect\ntime. Hostname patterns can only match via DNS forward-pinning: the DNS\nstub permits the lookup for a matching hostname rule, then pins the\nresolved A-record IPs so the raw TCP layer admits the follow-up\nconnection. A hostname rule is self-sufficient — it gates its own DNS\nlookup, so no paired [`http`](Egress::http) rule is required.",
           "type": "string"
         },
         "verdict": {
@@ -1089,7 +1089,7 @@
           ]
         },
         "match": {
-          "description": "Destination as `ip:port`, `cidr:port`, or `hostname:port`. A port is\n**required**, exactly as in [`TcpEgressRule::match_pattern`], and for the\nsame reason: a datagram is forwarded uninspected, so a portless grant\nwould be too broad.\n\nPort `53` is refused. Every unmarked DNS datagram is claimed by the\nsandbox's own DNS stub before any rule here can see it, so such a rule\ncould never take effect — and a rule that cannot match is worse than no\nrule, because a dead `deny` fails open.",
+          "description": "Destination as `ip:port`, `cidr:port`, or `hostname:port`. A port is\n**required**, exactly as in [`TcpEgressRule::match_pattern`], and for the\nsame reason: a datagram is forwarded uninspected, so a portless grant\nwould be too broad. Unlike there, every port (`:*`) is refused.\n\nPort `53` is refused. Every unmarked DNS datagram is claimed by the\nsandbox's own DNS stub before any rule here can see it, so such a rule\ncould never take effect — and a rule that cannot match is worse than no\nrule, because a dead `deny` fails open.",
           "type": "string"
         },
         "verdict": {
