@@ -53,6 +53,18 @@ async fn refusing_proxy(
     mpsc::UnboundedReceiver<String>,
     tokio::task::JoinHandle<String>,
 ) {
+    proxy_under(tls, refusing_policy(Vec::new())).await
+}
+
+/// A proxy under `policy`, as [`refusing_proxy`] sets one up.
+async fn proxy_under(
+    tls: bool,
+    policy: NetworkPolicy,
+) -> (
+    Arc<ProxyState>,
+    mpsc::UnboundedReceiver<String>,
+    tokio::task::JoinHandle<String>,
+) {
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
@@ -63,7 +75,7 @@ async fn refusing_proxy(
         target: SocketAddr::new("203.0.113.9".parse().unwrap(), port),
         origin: origin.local_addr().unwrap(),
     });
-    apply_network_policy(&state, refusing_policy(Vec::new()));
+    apply_network_policy(&state, policy);
     let ca = get_or_init_ca(&state).unwrap();
     *state.extra_ca_certs.write().unwrap() =
         rustls::pki_types::CertificateDer::pem_slice_iter(ca.ca_cert_pem().as_bytes())
@@ -93,9 +105,18 @@ async fn answer_one<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     while !head.ends_with(b"\r\n\r\n") {
         head.push(stream.read_u8().await.unwrap());
     }
+    let mut seen = String::from_utf8(head).unwrap();
+    let length = seen.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim().parse::<usize>().ok())?
+    });
+    let mut body = vec![0; length.unwrap_or_default()];
+    stream.read_exact(&mut body).await.unwrap();
+    seen.push_str(&String::from_utf8(body).unwrap());
     stream.write_all(OK).await.unwrap();
     stream.shutdown().await.ok();
-    String::from_utf8(head).unwrap()
+    seen
 }
 
 /// Send `request` through a `CONNECT` to `TARGET` and read the answer.
@@ -145,7 +166,10 @@ async fn a_refused_call_is_refused_on_a_host_whose_allow_terminates_nothing() {
 
     crate::blocked::tests::assert_blocked(
         &answer,
-        crate::blocked::BlockReason::RefusedCall { note: None },
+        crate::blocked::BlockReason::RefusedCall {
+            note: None,
+            unchecked: None,
+        },
         REFUSED_LINE,
     );
     assert!(
@@ -347,4 +371,167 @@ async fn a_tcp_allow_never_splices_a_host_a_refused_call_covers() {
         "{reasons:?}"
     );
     assert_not_served(served).await;
+}
+
+/// A policy whose refused calls on `HOST` read the body: a token minted from a
+/// form, and a secret of one type created from JSON.
+fn body_policy() -> NetworkPolicy {
+    let routes = crate::routing::parse_proxy_routes(&serde_json::json!([
+        { "match": "*", "verdict": "allow", "transport": "direct" },
+        {
+            "match": HOST,
+            "verdict": "deny",
+            "transport": "direct",
+            "refusal": { "reason": "refused-call", "note": "Refused by connector acme: calls that mint a key" },
+            "rules": [
+                { "method": "POST", "path": "/oauth/token", "form": { "grant_type": "client_credentials" } },
+                { "method": "POST", "path": "/v1/secrets", "json": { "type": "service-account-token" } },
+            ]
+        }
+    ]))
+    .unwrap()
+    .into_iter()
+    .map(|parsed| parsed.rule)
+    .collect();
+    NetworkPolicy {
+        routes,
+        default_verdict: Verdict::Deny,
+        default_transport: Transport::Direct,
+        ..Default::default()
+    }
+}
+
+/// Send `head`, then `body` on the socket after it, to the plain `http://`
+/// door, and read the answer.
+async fn through_plain_http(state: &Arc<ProxyState>, head: String, body: &[u8]) -> String {
+    let (mut client, server) = socket_pair().await;
+    let handler_state = state.clone();
+    tokio::spawn(async move {
+        handle_http_forward(
+            server,
+            &format!("{HOST}:80"),
+            head.into_bytes(),
+            &handler_state,
+            &test_actor(),
+        )
+        .await
+    });
+    client.write_all(body).await.unwrap();
+    let mut answer = Vec::new();
+    let _ = client.read_to_end(&mut answer).await;
+    String::from_utf8(answer).unwrap()
+}
+
+#[tokio::test]
+async fn a_refused_call_by_a_form_field_is_refused_on_terminated_https() {
+    let (state, mut audits, served) = proxy_under(true, body_policy()).await;
+    let body = "scope=all&grant_type=client_credentials";
+    let answer = through_connect(
+        &state,
+        &format!(
+            "POST /oauth/token HTTP/1.1\r\nHost: {HOST}\r\n\
+             Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert_eq!(
+        crate::blocked::tests::parse(&answer).2,
+        "Blocked by sandbox egress policy: POST api.example.test/oauth/token \
+         (reason: refused-call). Refused by connector acme: calls that mint a key. \
+         This is not a response from api.example.test."
+    );
+    let events = refusal_audits(&mut audits);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(
+        events[0]["metadata"].get("unchecked").is_none(),
+        "{events:?}"
+    );
+    assert_not_served(served).await;
+}
+
+#[tokio::test]
+async fn a_refused_call_by_a_json_member_is_refused_on_plain_http_with_a_chunked_body() {
+    let (state, mut audits, served) = proxy_under(false, body_policy()).await;
+    let head = format!(
+        "POST http://{HOST}/v1/secrets HTTP/1.1\r\nHost: {HOST}\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    let answer = through_plain_http(
+        &state,
+        head,
+        b"9\r\n{\"type\":\"\r\n17\r\nservice-account-token\"}\r\n0\r\n\r\n",
+    )
+    .await;
+    assert_eq!(
+        crate::blocked::tests::parse(&answer).1,
+        Some("refused-call"),
+        "{answer}"
+    );
+    assert_eq!(refusal_audits(&mut audits).len(), 1);
+    assert_not_served(served).await;
+}
+
+#[tokio::test]
+async fn a_compressed_body_a_refused_call_needs_is_refused_and_says_why() {
+    let (state, mut audits, served) = proxy_under(true, body_policy()).await;
+    let answer = through_connect(
+        &state,
+        &format!(
+            "POST /v1/secrets HTTP/1.1\r\nHost: {HOST}\r\nContent-Encoding: gzip\r\n\
+             Content-Length: 4\r\n\r\nabcd"
+        ),
+    )
+    .await;
+    assert_eq!(
+        crate::blocked::tests::parse(&answer).2,
+        "Blocked by sandbox egress policy: POST api.example.test/v1/secrets \
+         (reason: refused-call). Could not check it: the body is compressed. \
+         Refused by connector acme: calls that mint a key. \
+         This is not a response from api.example.test."
+    );
+    let events = refusal_audits(&mut audits);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["metadata"]["unchecked"], "body_compressed");
+    assert_not_served(served).await;
+}
+
+#[tokio::test]
+async fn a_body_no_refused_call_covers_goes_upstream_byte_for_byte() {
+    let (state, mut audits, served) = proxy_under(true, body_policy()).await;
+    let body = r#"{"type":"Opaque","type":"Opaque","data":{"k":"vA"}}"#;
+    let answer = through_connect(
+        &state,
+        &format!(
+            "POST /v1/secrets HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(answer.ends_with("ok"), "{answer}");
+    let seen = served.await.unwrap();
+    assert!(seen.starts_with("POST /v1/secrets HTTP/1.1\r\n"), "{seen}");
+    assert!(seen.ends_with(&format!("\r\n\r\n{body}")), "{seen}");
+    assert!(refusal_audits(&mut audits).is_empty());
+}
+
+#[tokio::test]
+async fn a_chunked_body_no_refused_call_covers_goes_upstream_whole() {
+    let (state, _audits, served) = proxy_under(false, body_policy()).await;
+    let head = format!(
+        "POST http://{HOST}/v1/secrets HTTP/1.1\r\nHost: {HOST}\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    let answer = through_plain_http(
+        &state,
+        head,
+        b"5\r\n{\"typ\r\n8\r\ne\":\"Opaq\r\n4\r\nue\"}\r\n0\r\n\r\n",
+    )
+    .await;
+    assert!(answer.ends_with("ok"), "{answer}");
+    let seen = served.await.unwrap();
+    assert!(seen.contains("Content-Length: 17\r\n"), "{seen}");
+    assert!(
+        !seen.to_ascii_lowercase().contains("transfer-encoding"),
+        "{seen}"
+    );
+    assert!(seen.ends_with("\r\n\r\n{\"type\":\"Opaque\"}"), "{seen}");
 }

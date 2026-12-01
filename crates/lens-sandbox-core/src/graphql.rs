@@ -679,6 +679,125 @@ fn unique_persisted_query_id(
     Ok(found.map(|(_, value)| value))
 }
 
+/// Every root field of every operation a request carries, each written
+/// `<operation type>.<field>`, as a refused call reads them; `None` when the
+/// request carries no GraphQL that can be read.
+///
+/// A refused call reads the way that refuses, so this reads more than
+/// [`classify_request`] does: every operation of a document, whatever
+/// `operationName` selects, and every `query` parameter of a `GET`. The
+/// documents are the `query` of a JSON body or of each member of a JSON array
+/// body, the whole body when `as_graphql` (a `Content-Type` of
+/// `application/graphql`), and the `query` parameters of a `GET`. A persisted
+/// query sent by its hash alone names nothing, so it cannot be read.
+pub(crate) fn root_field_names(
+    method: &str,
+    raw_target: &str,
+    as_graphql: bool,
+    body: &[u8],
+) -> Option<Vec<String>> {
+    let mut documents = Vec::new();
+    let is_get = method.eq_ignore_ascii_case("GET");
+    if is_get {
+        let params = parse_query_params(raw_target).ok()?;
+        documents.extend(params.get("query").into_iter().flatten().cloned());
+    }
+    if !is_get || !body.is_empty() {
+        if as_graphql {
+            documents.push(std::str::from_utf8(body).ok()?.to_string());
+        } else {
+            documents.extend(json_body_documents(body)?);
+        }
+    }
+    if documents.is_empty() {
+        return None;
+    }
+    let mut names = Vec::new();
+    for document in &documents {
+        for name in document_root_fields(document)? {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    Some(names)
+}
+
+/// The `query` of a JSON body, or of each member of a JSON array body.
+fn json_body_documents(body: &[u8]) -> Option<Vec<String>> {
+    let value = crate::http_body::parse_json_strict(body).ok()?;
+    let envelopes = match value {
+        serde_json::Value::Array(items)
+            if !items.is_empty() && items.len() <= MAX_OPERATIONS_PER_REQUEST =>
+        {
+            items
+        }
+        serde_json::Value::Object(_) => vec![value],
+        _ => return None,
+    };
+    envelopes
+        .iter()
+        .map(|envelope| {
+            envelope
+                .get("query")?
+                .as_str()
+                .filter(|document| !document.trim().is_empty())
+                .map(ToString::to_string)
+        })
+        .collect()
+}
+
+/// The root fields of every operation of one document, by operation type.
+fn document_root_fields(document: &str) -> Option<Vec<String>> {
+    let parsed = Parser::new(document)
+        .recursion_limit(PARSER_RECURSION_LIMIT)
+        .token_limit(PARSER_TOKEN_LIMIT)
+        .parse();
+    if parsed.errors().next().is_some() {
+        return None;
+    }
+    let mut operations = Vec::new();
+    let mut fragments = HashMap::new();
+    for definition in parsed.document().definitions() {
+        match definition {
+            cst::Definition::OperationDefinition(operation) => operations.push(operation),
+            cst::Definition::FragmentDefinition(fragment) => {
+                let name = fragment.fragment_name()?.name()?.text().to_string();
+                if fragments.insert(name, fragment).is_some() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    if operations.is_empty() {
+        return None;
+    }
+    let mut names = Vec::new();
+    for operation in operations {
+        let kind = match operation_type(&operation) {
+            GraphqlOperationType::Query => "query",
+            GraphqlOperationType::Mutation => "mutation",
+            GraphqlOperationType::Subscription => "subscription",
+        };
+        let mut fields = Vec::new();
+        collect_root_fields(
+            operation.selection_set()?,
+            &fragments,
+            &serde_json::Value::Null,
+            &mut HashSet::new(),
+            &mut fields,
+        )
+        .ok()?;
+        names.extend(
+            fields
+                .into_iter()
+                .map(|field| format!("{kind}.{}", field.name)),
+        );
+    }
+    Some(names)
+}
+
 /// Read a GraphQL request and judge it against the rules that cover its head.
 ///
 /// The two halves always belong together: a caller that read the body and did
@@ -903,6 +1022,7 @@ pub async fn read_body_for_inspection<C>(
     header_str: &str,
     method: &str,
     framing: BodyFraming,
+    held: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, String>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -921,6 +1041,7 @@ where
         header_str,
         framing,
         crate::http_body::MAX_INSPECT_BYTES,
+        held,
     )
     .await
 }
@@ -928,6 +1049,100 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(method: &str, target: &str, as_graphql: bool, body: &str) -> Option<Vec<String>> {
+        root_field_names(method, target, as_graphql, body.as_bytes())
+    }
+
+    #[test]
+    fn a_refused_call_reads_each_root_field_by_its_operation_type() {
+        assert_eq!(
+            names(
+                "POST",
+                "/graphql",
+                false,
+                r#"{"query":"mutation { a: createIssue(x: 1) { id } viewer @skip(if: true) { login } }"}"#
+            ),
+            Some(vec![
+                "mutation.createIssue".to_string(),
+                "mutation.viewer".to_string()
+            ])
+        );
+        assert_eq!(
+            names(
+                "POST",
+                "/graphql",
+                false,
+                r#"{"query":"{ viewer { login } }"}"#
+            ),
+            Some(vec!["query.viewer".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_refused_call_reads_through_fragments_and_every_operation_of_a_document() {
+        let document = "query Q { ...F } fragment F on Query { secrets ... on Query { tokens } } \
+             mutation M { deleteRepository }";
+        let body = serde_json::json!({ "query": document, "operationName": "Q" }).to_string();
+        assert_eq!(
+            names("POST", "/graphql", false, &body),
+            Some(vec![
+                "query.secrets".to_string(),
+                "query.tokens".to_string(),
+                "mutation.deleteRepository".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_refused_call_reads_every_member_of_a_batch() {
+        let body = r#"[{"query":"{ viewer }"},{"query":"mutation { createToken }"}]"#;
+        assert_eq!(
+            names("POST", "/graphql", false, body),
+            Some(vec![
+                "query.viewer".to_string(),
+                "mutation.createToken".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn a_refused_call_reads_a_graphql_body_and_the_query_of_a_get() {
+        assert_eq!(
+            names("POST", "/graphql", true, "mutation { createToken }"),
+            Some(vec!["mutation.createToken".to_string()])
+        );
+        assert_eq!(
+            names(
+                "GET",
+                "/graphql?query=mutation%20%7B%20createToken%20%7D",
+                false,
+                ""
+            ),
+            Some(vec!["mutation.createToken".to_string()])
+        );
+    }
+
+    #[test]
+    fn a_request_whose_operations_cannot_be_read_is_not_graphql() {
+        for (method, target, as_graphql, body) in [
+            ("POST", "/graphql", false, "not json"),
+            ("POST", "/graphql", false, ""),
+            ("POST", "/graphql", false, r#"{"query":"mutation {"}"#),
+            (
+                "POST",
+                "/graphql",
+                false,
+                r#"{"extensions":{"persistedQuery":{"version":1,"sha256Hash":"abc"}}}"#,
+            ),
+            ("POST", "/graphql", false, r#"[{"query":"{ a }"}, 3]"#),
+            ("POST", "/graphql", false, "[]"),
+            ("POST", "/graphql", true, "{"),
+            ("GET", "/graphql", false, ""),
+        ] {
+            assert_eq!(names(method, target, as_graphql, body), None, "{body}");
+        }
+    }
 
     fn post(body: &str) -> Result<RequestInfo, String> {
         classify_request("POST", "/graphql", body.as_bytes())

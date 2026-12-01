@@ -53,8 +53,12 @@ pub(crate) enum BlockReason {
     /// instance metadata service, which no rule opens.
     InstanceMetadata,
     /// The request is one of a `deny` rule's refused calls (see
-    /// [`crate::refused_call`]); `note`, from the rule's refusal, says whose.
-    RefusedCall { note: Option<String> },
+    /// [`crate::refused_call`]); `note`, from the rule's refusal, says whose,
+    /// and `unchecked` why the line that refused it could not check it.
+    RefusedCall {
+        note: Option<String>,
+        unchecked: Option<crate::refused_call::CouldNotCheck>,
+    },
 }
 
 impl BlockReason {
@@ -83,16 +87,42 @@ impl BlockReason {
                 RefusalReason::ConnectorElsewhere => Self::ConnectorElsewhere {
                     note: refusal.note.clone(),
                 },
-                RefusalReason::RefusedCall => Self::refused_call(Some(refusal)),
+                RefusalReason::RefusedCall => Self::refused_call(Some(refusal), None),
             },
         }
     }
 
     /// The refusal of a request a refused-calls rule covers, with the note of
-    /// the rule's refusal when it gives one.
-    pub(crate) fn refused_call(refusal: Option<&crate::policy_schema::Refusal>) -> Self {
+    /// the rule's refusal when it gives one, and why the line could not check
+    /// the request when it could not.
+    pub(crate) fn refused_call(
+        refusal: Option<&crate::policy_schema::Refusal>,
+        unchecked: Option<crate::refused_call::CouldNotCheck>,
+    ) -> Self {
         Self::RefusedCall {
             note: refusal.map(|refusal| refusal.note.clone()),
+            unchecked,
+        }
+    }
+
+    /// The audit metadata of this refusal: its code, and for a refused call
+    /// that could not check the request, the code of why.
+    pub(crate) fn audit_metadata(&self) -> serde_json::Value {
+        match self {
+            Self::RefusedCall {
+                unchecked: Some(unchecked),
+                ..
+            } => serde_json::json!({ "reason": self.code(), "unchecked": unchecked.code() }),
+            _ => serde_json::json!({ "reason": self.code() }),
+        }
+    }
+
+    /// The sentence the body adds after the reason when a refused call could
+    /// not check the request.
+    fn could_not_check(&self) -> Option<&'static str> {
+        match self {
+            Self::RefusedCall { unchecked, .. } => unchecked.map(|reason| reason.words()),
+            _ => None,
         }
     }
 
@@ -118,7 +148,7 @@ impl BlockReason {
     fn note(&self) -> Option<&str> {
         match self {
             Self::ConnectorElsewhere { note } | Self::PlaceholderOffHost { note } => Some(note),
-            Self::RefusedCall { note } => note.as_deref(),
+            Self::RefusedCall { note, .. } => note.as_deref(),
             Self::PlaceholderNoGrant => {
                 Some("The placeholder it carries matches no current grant: the grant is gone")
             }
@@ -211,11 +241,14 @@ pub(crate) fn response(
     };
     let code = reason.code();
     let by = label.map_or_else(String::new, |label| format!("{label} "));
+    let unchecked = reason.could_not_check().map_or_else(String::new, |words| {
+        format!(" Could not check it: {words}.")
+    });
     let note = reason
         .note()
         .map_or_else(String::new, |note| format!(" {note}."));
     let body = format!(
-        "Blocked by {by}sandbox egress policy: {method} {shown} (reason: {code}).{note} \
+        "Blocked by {by}sandbox egress policy: {method} {shown} (reason: {code}).{unchecked}{note} \
          This is not a response from {hostname}.\n"
     );
     // The `Proxy-Status` member names the intermediary with a token, which a
@@ -498,7 +531,13 @@ pub(crate) mod tests {
             ),
             (BlockReason::PlaceholderNoGrant, "placeholder-no-grant"),
             (BlockReason::InstanceMetadata, "instance-metadata"),
-            (BlockReason::RefusedCall { note: None }, "refused-call"),
+            (
+                BlockReason::RefusedCall {
+                    note: None,
+                    unchecked: None,
+                },
+                "refused-call",
+            ),
         ] {
             let text = String::from_utf8(response(None, reason, "GET", "h.example", "/")).unwrap();
             assert_eq!(parse(&text).1, Some(code));
@@ -510,7 +549,7 @@ pub(crate) mod tests {
     fn a_refused_call_names_its_request_and_says_a_note_only_when_given() {
         let bare = String::from_utf8(response(
             None,
-            BlockReason::refused_call(None),
+            BlockReason::refused_call(None, None),
             "POST",
             "sts.amazonaws.com:443",
             "/?Action=AssumeRole",
@@ -518,7 +557,10 @@ pub(crate) mod tests {
         .unwrap();
         assert_blocked(
             &bare,
-            BlockReason::RefusedCall { note: None },
+            BlockReason::RefusedCall {
+                note: None,
+                unchecked: None,
+            },
             "Blocked by sandbox egress policy: POST sts.amazonaws.com/ (reason: refused-call). \
              This is not a response from sts.amazonaws.com.",
         );
@@ -539,6 +581,42 @@ pub(crate) mod tests {
             "Blocked by sandbox egress policy: POST sts.amazonaws.com/ (reason: refused-call). \
              Refused by connector aws: calls that return real credentials. \
              This is not a response from sts.amazonaws.com."
+        );
+    }
+
+    #[test]
+    fn a_refused_call_that_could_not_check_says_why_before_its_note() {
+        let refusal = crate::policy_schema::Refusal {
+            reason: crate::policy_schema::RefusalReason::RefusedCall,
+            note: "Refused by connector github".to_string(),
+        };
+        let block = BlockReason::refused_call(
+            Some(&refusal),
+            Some(crate::refused_call::CouldNotCheck::Body(
+                crate::refused_call::UnreadBody::Compressed,
+            )),
+        );
+        assert_eq!(
+            block.audit_metadata(),
+            serde_json::json!({ "reason": "refused-call", "unchecked": "body_compressed" })
+        );
+        let text = String::from_utf8(response(
+            None,
+            block,
+            "POST",
+            "api.github.com:443",
+            "/graphql",
+        ))
+        .unwrap();
+        assert_eq!(
+            parse(&text).2,
+            "Blocked by sandbox egress policy: POST api.github.com/graphql (reason: refused-call). \
+             Could not check it: the body is compressed. Refused by connector github. \
+             This is not a response from api.github.com."
+        );
+        assert_eq!(
+            BlockReason::refused_call(None, None).audit_metadata(),
+            serde_json::json!({ "reason": "refused-call" })
         );
     }
 

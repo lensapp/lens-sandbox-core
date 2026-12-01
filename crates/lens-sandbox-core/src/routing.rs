@@ -2100,7 +2100,7 @@ mod tests {
             ),
             (
                 r#"{"verdict": "deny", "rules": [{"path": "/graphql", "graphql": {"operationType": "mutation"}}]}"#,
-                "a body field a refused call cannot read yet",
+                "an operation object, which only an allow line reads",
             ),
             (
                 r#"{"verdict": "deny", "binaries": ["/usr/bin/curl"], "rules": [{"method": "POST"}]}"#,

@@ -562,18 +562,70 @@ pub(crate) fn destination_http_rules(
     }
 }
 
-/// The refusal of the request whose head is `head`, sent to `target_host`
-/// (`host:port`) over `scheme`, when one of the policy's refused calls covers it.
+/// What the policy's refused calls decide for the request whose head is
+/// `head`, sent to `target_host` (`host:port`) over `scheme`, with `body`.
 pub(crate) fn refused_call(
     state: &ProxyState,
     target_host: &str,
     scheme: Scheme,
     head: &str,
-) -> Option<crate::blocked::BlockReason> {
+    body: crate::refused_call::Body<'_>,
+) -> RefusedCall {
     let policy = state.policy.read().unwrap();
     let request = crate::refused_call::ReadRequest::from_head(head);
-    crate::refused_call::refusing_route(&policy.routes, target_host, scheme, &request)
-        .map(|rule| crate::blocked::BlockReason::refused_call(rule.refusal.as_ref()))
+    match crate::refused_call::check(&policy.routes, target_host, scheme, &request, body) {
+        crate::refused_call::Decision::Pass => RefusedCall::Pass,
+        crate::refused_call::Decision::NeedsBody => RefusedCall::NeedsBody,
+        crate::refused_call::Decision::Refuse { rule, unchecked } => RefusedCall::Refuse(
+            crate::blocked::BlockReason::refused_call(rule.refusal.as_ref(), unchecked),
+        ),
+    }
+}
+
+/// What the refused calls decide for one request, as a door acts on it.
+#[derive(Debug)]
+pub(crate) enum RefusedCall {
+    Pass,
+    /// A line whose other fields match reads the body, still on the socket.
+    NeedsBody,
+    Refuse(crate::blocked::BlockReason),
+}
+
+/// The refusal of the request whose head is `head` when one of the policy's
+/// refused calls covers it, its body read from `client` when a line needs it.
+/// A body read is kept in `held`, `Transfer-Encoding` undone, for the rest of
+/// the request to replay; `Err` when it ends early or its framing is broken.
+pub(crate) async fn check_refused_calls<C>(
+    state: &ProxyState,
+    target_host: &str,
+    scheme: Scheme,
+    head: &str,
+    client: &mut C,
+    held: &mut Option<Vec<u8>>,
+) -> Result<Option<crate::blocked::BlockReason>, String>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use crate::refused_call::Body;
+    let read = match refused_call(state, target_host, scheme, head, Body::NotRead) {
+        RefusedCall::Pass => return Ok(None),
+        RefusedCall::Refuse(block) => return Ok(Some(block)),
+        RefusedCall::NeedsBody => crate::refused_call::read_body(client, head).await?,
+    };
+    let body = match &read {
+        Ok(bytes) => Body::Read(bytes),
+        Err(reason) => Body::Unreadable(*reason),
+    };
+    let decided = refused_call(state, target_host, scheme, head, body);
+    if let Ok(bytes) = read
+        && crate::http_body::determine_body_framing(head) != crate::http_body::BodyFraming::None
+    {
+        *held = Some(bytes);
+    }
+    Ok(match decided {
+        RefusedCall::Refuse(block) => Some(block),
+        RefusedCall::Pass | RefusedCall::NeedsBody => None,
+    })
 }
 
 /// Get or initialize the ephemeral CA for MITM TLS interception.
@@ -1353,18 +1405,33 @@ async fn handle_http_forward(
     }
 
     // A refused call is checked before every other rule, the `egress.tcp`
-    // table's included: this door holds the head whatever is done with it.
-    if let Some(block) = refused_call(state, target_host, Scheme::Http, &header_str) {
-        tracing::info!(target = %target_host, method = %method, path = %raw_no_query, "HTTP forward proxy request is a refused call");
-        emit_policy_deny_http(
-            state,
-            target_host,
-            method,
-            raw_no_query,
-            block.code(),
-            actor,
-        );
-        return refusal.refuse(&mut client, block).await;
+    // table's included: this door holds the head whatever is done with it. A
+    // body it has to read stays held for the rest of the request.
+    let mut buffered_body: Option<Vec<u8>> = None;
+    let refused = check_refused_calls(
+        state,
+        target_host,
+        Scheme::Http,
+        &header_str,
+        &mut client,
+        &mut buffered_body,
+    )
+    .await;
+    match refused {
+        Ok(None) => {}
+        Ok(Some(block)) => {
+            tracing::info!(target = %target_host, method = %method, path = %raw_no_query, "HTTP forward proxy request is a refused call");
+            emit_http_refusal(
+                state,
+                target_host,
+                method,
+                raw_no_query,
+                block.audit_metadata(),
+                actor,
+            );
+            return refusal.refuse(&mut client, block).await;
+        }
+        Err(detail) => return refusal.deny(&mut client, &detail).await,
     }
 
     // An `llm` route claims this request and this door cannot honour it: there is
@@ -1396,8 +1463,16 @@ async fn handle_http_forward(
     {
         let head =
             rewrite_http_forward_request(&header_str, &path, target_host, Reuse::OneRequestOnly);
-        return http_forward_raw_passthrough(client, target_host, &head, &decision, state, actor)
-            .await;
+        return http_forward_raw_passthrough(
+            client,
+            target_host,
+            &head,
+            buffered_body,
+            &decision,
+            state,
+            actor,
+        )
+        .await;
     }
 
     // Find the matching route rule (same logic as CONNECT, but scheme is http
@@ -1462,8 +1537,8 @@ async fn handle_http_forward(
     let relative_request = rewrite_http_forward_request(&header_str, &path, target_host, reuse);
 
     // Enforce HTTP rules. A body-reading rule reads the body, which is still on
-    // the socket: the head was read one byte at a time, up to its terminator.
-    let mut buffered_body: Option<Vec<u8>> = None;
+    // the socket unless a refused call read it: the head was read one byte at a
+    // time, up to its terminator.
     let mut mcp_request: Option<crate::mcp::RequestInfo> = None;
     match crate::routing::classify_http_request(&domain_http_rules, method, &normalized_path) {
         crate::routing::HttpRuleOutcome::Allow => {}
@@ -1484,6 +1559,7 @@ async fn handle_http_forward(
                 &header_str,
                 method,
                 framing,
+                buffered_body.take(),
             )
             .await
             {
@@ -1506,6 +1582,7 @@ async fn handle_http_forward(
                 &header_str,
                 method,
                 framing,
+                buffered_body.take(),
             )
             .await
             {
@@ -2501,8 +2578,15 @@ async fn handle_https_forward(
     };
 
     // A refused call is checked before every other rule, as on the plain
-    // `http://` door; the MITM checks a request this door hands it again.
-    if let Some(block) = refused_call(state, target_host, Scheme::Https, &header_str) {
+    // `http://` door; the MITM checks a request this door hands it again, and
+    // reads its body there when a line needs it.
+    if let RefusedCall::Refuse(block) = refused_call(
+        state,
+        target_host,
+        Scheme::Https,
+        &header_str,
+        crate::refused_call::Body::NotRead,
+    ) {
         let (method, _) = request_target(&header_str);
         let seen = crate::blocked::SeenRequest::new(method, &path);
         emit_refused_https(state, target_host, &block, Some(&seen), actor);
@@ -3478,6 +3562,7 @@ async fn raw_verdict_admits(
             emit_policy_deny_connect(state, target, TCP_LIFTS_REFUSED_CALL, actor);
             Err(crate::blocked::BlockReason::RefusedCall {
                 note: Some(TCP_LIFTS_NOTE.to_string()),
+                unchecked: None,
             })
         }
         Verdict::Deny => {
@@ -3666,6 +3751,7 @@ async fn http_forward_raw_passthrough(
     mut client: TcpStream,
     target_host: &str,
     request_head: &str,
+    held_body: Option<Vec<u8>>,
     decision: &RawDecision,
     state: &Arc<ProxyState>,
     actor: &crate::peer_process::ActorContext,
@@ -3698,9 +3784,17 @@ async fn http_forward_raw_passthrough(
             }
         };
 
-    upstream
-        .write_all(format!("{request_head}\r\n\r\n").as_bytes())
-        .await?;
+    // A body a refused call read is off the socket, so it goes with the head.
+    let sent = match held_body {
+        Some(body) => {
+            let head = crate::http_body::reframe_head_as_content_length(request_head, body.len());
+            let mut sent = format!("{head}\r\n\r\n").into_bytes();
+            sent.extend_from_slice(&body);
+            sent
+        }
+        None => format!("{request_head}\r\n\r\n").into_bytes(),
+    };
+    upstream.write_all(&sent).await?;
     tracing::debug!(target = %target_host, "HTTP forward proxy RAW passthrough");
     emit_audit(state, target_host, "success", 200, actor);
     tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
@@ -4451,16 +4545,16 @@ pub(crate) fn emit_policy_deny_connect(
 pub(crate) fn emit_refused_https(
     state: &Arc<ProxyState>,
     target_host: &str,
-    reason: &crate::blocked::BlockReason,
+    block: &crate::blocked::BlockReason,
     seen: Option<&crate::blocked::SeenRequest>,
     actor: &crate::peer_process::ActorContext,
 ) {
     use crate::blocked::BlockReason;
-    let reason = match reason {
+    let reason = match block {
         BlockReason::PolicyDeny
         | BlockReason::BinaryNotAllowed
         | BlockReason::InstanceMetadata
-        | BlockReason::RefusedCall { .. } => Some(reason.code()),
+        | BlockReason::RefusedCall { .. } => Some(block.code()),
         BlockReason::ConnectorElsewhere { .. } => Some(BlockReason::PolicyDeny.code()),
         BlockReason::UpstreamPolicy => None,
         BlockReason::AskDeclined
@@ -4475,12 +4569,16 @@ pub(crate) fn emit_refused_https(
         }
         return;
     };
+    let metadata = match block {
+        BlockReason::RefusedCall { .. } => Some(block.audit_metadata()),
+        _ => reason.map(|reason| serde_json::json!({ "reason": reason })),
+    };
     let host = extract_hostname(target_host);
     emit_audit_action_with_metadata(
         state,
         "failure",
         403,
-        reason.map(|reason| serde_json::json!({ "reason": reason })),
+        metadata,
         RequestFacts {
             action: &format!("{} https://{target_host}{}", request.method, request.path),
             method: &request.method,
@@ -4501,12 +4599,31 @@ fn emit_policy_deny_http(
     reason: &str,
     actor: &crate::peer_process::ActorContext,
 ) {
+    emit_http_refusal(
+        state,
+        target_host,
+        method,
+        path,
+        serde_json::json!({ "reason": reason }),
+        actor,
+    );
+}
+
+/// Audit an HTTP forward request refused by policy, with its `metadata`.
+fn emit_http_refusal(
+    state: &Arc<ProxyState>,
+    target_host: &str,
+    method: &str,
+    path: &str,
+    metadata: serde_json::Value,
+    actor: &crate::peer_process::ActorContext,
+) {
     let host = extract_hostname(target_host);
     emit_audit_action_with_metadata(
         state,
         "failure",
         403,
-        Some(serde_json::json!({ "reason": reason })),
+        Some(metadata),
         RequestFacts {
             action: &format!("{method} http://{target_host}{path}"),
             method,

@@ -463,8 +463,23 @@ pub struct RouteRule {
     /// set `tlsTerminate`. A refused request is answered `403` with
     /// `X-Sandbox-Blocked: refused-call`. A refused-calls rule may not carry
     /// `binaries`, and its `refusal`, if any, gives the reason `refused-call`.
-    /// Each line sets at least one of `method`, `path`, `headers` and `query`;
-    /// `graphql` and `mcp` are refused on it for now.
+    /// Each line sets at least one of `method`, `path`, `headers`, `query`,
+    /// `form`, `json` and `graphql` (a string); `mcp` is refused on it for now.
+    ///
+    /// A line that sets `form`, `json` or `graphql` reads the body, and only
+    /// once its other fields match. The body is read in the format the field
+    /// names, whatever `Content-Type` says, at most
+    /// [`crate::http_body::MAX_REFUSED_CALL_BODY_BYTES`] once
+    /// `Transfer-Encoding` is undone, never decompressed, and sent upstream
+    /// unchanged once read (a chunked body as one `Content-Length` body). A
+    /// body such a line cannot read is refused, and the body of the `403` says
+    /// why after the reason: `Could not check it: the body is over the limit`
+    /// (`body_too_large`), `the body is compressed` (`body_compressed`, a
+    /// `Content-Encoding` other than `identity`), `the body is not JSON`,
+    /// `GraphQL` or `a form` (`body_not_format`, a body that does not parse or a
+    /// persisted query sent by its hash alone), or `the body is a stream`
+    /// (`body_stream`, a request that upgrades its connection). The audit
+    /// carries the code as `metadata.unchecked`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("default" = []))]
     pub rules: Vec<HttpRule>,
@@ -570,6 +585,21 @@ pub struct HttpRule {
     /// value pattern, as [`Self::headers`] reads a header. At least one name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<BTreeMap<String, String>>,
+
+    /// Refused calls only: each named field of the body read as a form
+    /// (`application/x-www-form-urlencoded`), decoded as [`Self::query`] is,
+    /// against a value pattern. At least one name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<BTreeMap<String, String>>,
+
+    /// Refused calls only: each named member of the body's top-level JSON
+    /// object against a value pattern. A string matches by its text; a number,
+    /// `true`, `false` or `null` as it is written; an object or an array
+    /// matches no pattern but `*`. A member written twice matches when either
+    /// value does; a body that is JSON but not an object carries no member. At
+    /// least one name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub json: Option<BTreeMap<String, String>>,
 
     /// Refused calls only: match the path and every value of the line without
     /// regard to case. Default `false`.
