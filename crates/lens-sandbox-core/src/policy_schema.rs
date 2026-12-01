@@ -6,7 +6,7 @@
 //! Transport-only fields (proxyUpstream, proxyUpstreamPlainHttp, proxyCaCert, minProtocolDate) are intentionally
 //! excluded — they're filled by the server, not part of the policy definition.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -449,8 +449,22 @@ pub struct RouteRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forward: Option<ForwardConfig>,
 
-    /// HTTP-level rules. When present, only matching requests are allowed (deny-by-default).
-    /// When absent or empty, all HTTP requests to this destination are allowed.
+    /// HTTP-level rules, one line each. On an `allow` or `ask` rule, only the
+    /// requests a line covers are admitted (deny-by-default); absent or empty,
+    /// every request to the destination is.
+    ///
+    /// On a `deny` rule, the lines are its **refused calls**: the rule refuses
+    /// only the requests a line covers, and takes no part in choosing the rule
+    /// that decides a destination. Every request any door reads to a
+    /// destination its `match` (and `scheme`) covers is checked against them
+    /// before any other rule, whatever their order, and no `allow` lifts one.
+    /// A destination a refused call covers always has its requests read: the
+    /// proxy terminates TLS for it even where the rule that admits it does not
+    /// set `tlsTerminate`. A refused request is answered `403` with
+    /// `X-Sandbox-Blocked: refused-call`. A refused-calls rule may not carry
+    /// `binaries`, and its `refusal`, if any, gives the reason `refused-call`.
+    /// Each line sets at least one of `method`, `path`, `headers` and `query`;
+    /// `graphql` and `mcp` are refused on it for now.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[schemars(extend("default" = []))]
     pub rules: Vec<HttpRule>,
@@ -509,6 +523,9 @@ pub enum RefusalReason {
     /// `connector-elsewhere`: a connector the sandbox was granted serves the
     /// destination, and its connection works only somewhere else.
     ConnectorElsewhere,
+    /// `refused-call`: the request is one of a `deny` rule's refused calls.
+    /// Only a `deny` rule with `rules` gives it, and such a rule gives no other.
+    RefusedCall,
 }
 
 /// A request restriction within a route rule: the method and path it covers,
@@ -518,16 +535,51 @@ pub enum RefusalReason {
 /// admits, so a key serde could not place is a narrowing that would go missing:
 /// a misspelt `graphql` or `mcp` would leave the bare method and path behind as
 /// an unconditional allow.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HttpRule {
-    /// HTTP method (GET, POST, * for any). Omit for any method.
+    /// HTTP method (GET, POST, * for any). Omit for any method. On a refused
+    /// call the method is matched exactly, without regard to case.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
 
     /// URL path glob pattern (/api/v1/*, /health, ** for any). Omit for any path.
+    ///
+    /// On a refused call it is a path pattern: cut into segments at `/`, `*`
+    /// within a segment matches any run of characters (`*:generate*`), and `**`
+    /// as a whole segment matches zero or more segments. It must start with
+    /// `/`. The request's path is normalized first: percent-encoded unreserved
+    /// characters decoded, other escapes in uppercase hex, `.` and `..`
+    /// segments removed, repeated `/` merged, and an encoded `/` kept in its
+    /// segment. It is matched a second time with each encoded `/` (and `\`)
+    /// read as a separator, and refused when either matches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+
+    /// Refused calls only: each named header's value against a value pattern,
+    /// the name without regard to case. A value pattern is text in which `*`
+    /// matches any run of characters, the empty one included; without `*` it
+    /// matches only that exact value. A header the request does not carry
+    /// matches nothing, `*` included; one it carries more than once matches
+    /// when any of its values does. At least one name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<BTreeMap<String, String>>,
+
+    /// Refused calls only: each named parameter of the query string,
+    /// percent-decoded (`+` read both as itself and as a space), against a
+    /// value pattern, as [`Self::headers`] reads a header. At least one name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<BTreeMap<String, String>>,
+
+    /// Refused calls only: match the path and every value of the line without
+    /// regard to case. Default `false`.
+    #[serde(
+        default,
+        rename = "ignoreCase",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    #[schemars(extend("default" = false))]
+    pub ignore_case: bool,
 
     /// GraphQL operation this rule covers. Set it only for a GraphQL endpoint:
     /// the proxy then reads the request body, because a GraphQL request puts

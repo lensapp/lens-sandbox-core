@@ -284,6 +284,7 @@ async fn the_route_rules_judge_a_forwarded_request_before_it_is_sent() {
         path: None,
         graphql: None,
         mcp: None,
+        ..Default::default()
     }];
     let (state, _audits) = test_state();
     let answer = through_the_mitm(&state, &[], reads_only, forward, |s| {

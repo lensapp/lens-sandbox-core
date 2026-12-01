@@ -80,6 +80,13 @@ impl TryFrom<crate::policy_schema::RouteRule> for RouteRule {
 
         let matcher = parse_matcher(&raw.match_pattern)?;
 
+        if verdict == Verdict::Deny && !raw.rules.is_empty() {
+            return refused_calls_rule(raw, matcher);
+        }
+        for line in &raw.rules {
+            crate::refused_call::check_not_refused_call_line(line, &raw.match_pattern)?;
+        }
+
         let http_rules: Vec<HttpRule> = raw
             .rules
             .into_iter()
@@ -139,6 +146,12 @@ impl TryFrom<crate::policy_schema::RouteRule> for RouteRule {
                     raw.match_pattern
                 ));
             }
+            if refusal.reason == crate::policy_schema::RefusalReason::RefusedCall {
+                return Err(format!(
+                    "route {} gives the reason refused-call, which only a deny rule with rules gives",
+                    raw.match_pattern
+                ));
+            }
             crate::blocked::check_note(&refusal.note)
                 .map_err(|e| format!("route {}: {e}", raw.match_pattern))?;
         }
@@ -154,6 +167,40 @@ impl TryFrom<crate::policy_schema::RouteRule> for RouteRule {
             refusal: raw.refusal,
         })
     }
+}
+
+/// A `deny` route with lines: its refused calls (see [`crate::refused_call`]).
+fn refused_calls_rule(
+    raw: crate::policy_schema::RouteRule,
+    matcher: RouteMatcher,
+) -> Result<RouteRule, String> {
+    let pattern = &raw.match_pattern;
+    for line in &raw.rules {
+        crate::refused_call::check_line(line, pattern)?;
+    }
+    if raw.binaries.is_some() {
+        return Err(format!(
+            "route {pattern} refuses calls for every program, so it may not carry binaries"
+        ));
+    }
+    if let Some(refusal) = &raw.refusal {
+        if refusal.reason != crate::policy_schema::RefusalReason::RefusedCall {
+            return Err(format!(
+                "route {pattern} refuses calls, so its refusal gives the reason refused-call"
+            ));
+        }
+        crate::blocked::check_note(&refusal.note).map_err(|e| format!("route {pattern}: {e}"))?;
+    }
+    Ok(RouteRule {
+        matcher,
+        verdict: Verdict::Deny,
+        transport: raw.transport,
+        tls_terminate: false,
+        http_rules: raw.rules,
+        scheme: raw.scheme,
+        binaries: None,
+        refusal: raw.refusal,
+    })
 }
 
 /// Parse a `match` pattern into a [`RouteMatcher`]. Shared by application-layer
@@ -248,7 +295,10 @@ pub(crate) fn overlapping_http_rules<'a>(
             RouteMatcher::Domain(host) => (host, None),
             RouteMatcher::Cidr(_) | RouteMatcher::CidrPort(_, _) => continue,
         };
-        for route in routes {
+        for route in routes
+            .iter()
+            .filter(|route| !crate::refused_call::is_refused_calls(route))
+        {
             let covers = match &route.matcher {
                 RouteMatcher::Domain(pattern) => patterns_overlap(pattern, host),
                 RouteMatcher::HostPort(pattern, p) => {
@@ -617,6 +667,10 @@ pub(crate) fn hostname_match_for_caller(
 /// an IP literal, and admitting one would leak CIDR policy to the upstream
 /// resolver. Address-based access is enforced at the TCP layer instead.
 fn qname_matches_rule(rule: &RouteRule, lower: &str) -> bool {
+    // A refused-calls rule decides no name; the rule that admits it does.
+    if crate::refused_call::is_refused_calls(rule) {
+        return false;
+    }
     match &rule.matcher {
         RouteMatcher::Domain(pattern) => domain_matches(pattern, lower),
         RouteMatcher::HostPort(pattern_host, _) => domain_matches(pattern_host, lower),
@@ -668,40 +722,13 @@ pub fn find_matching_route<'a>(
     request_scheme: Scheme,
     caller: Option<&crate::peer_process::PeerProcess>,
 ) -> RouteOutcome<'a> {
-    let hostname = if host.starts_with('[') {
-        host.split(']')
-            .next()
-            .unwrap_or(host)
-            .trim_start_matches('[')
-    } else {
-        host.split(':').next().unwrap_or(host)
-    };
-
     let mut binary_filtered = false;
     for rule in routes {
-        if let Some(required) = rule.scheme
-            && required != request_scheme
+        // A refused-calls rule refuses requests, never a destination; see
+        // `crate::refused_call`.
+        if crate::refused_call::is_refused_calls(rule)
+            || !rule_covers_target(rule, host, Some(request_scheme))
         {
-            continue;
-        }
-        let matched = match &rule.matcher {
-            RouteMatcher::Domain(pattern) => domain_matches(pattern, hostname),
-            RouteMatcher::Cidr(cidr) => hostname
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| cidr.contains(&ip.to_canonical())),
-            RouteMatcher::CidrPort(cidr, pattern_port) => {
-                hostname
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| cidr.contains(&ip.to_canonical()))
-                    && extract_port(host, 443) == *pattern_port
-            }
-            RouteMatcher::HostPort(pattern_host, pattern_port) => {
-                let target_hostname = extract_hostname(host).to_ascii_lowercase();
-                let target_port = extract_port(host, 443);
-                domain_matches(pattern_host, &target_hostname) && *pattern_port == target_port
-            }
-        };
-        if !matched {
             continue;
         }
         if caller_admits_rule(rule, caller, binary_filtered) {
@@ -715,6 +742,42 @@ pub fn find_matching_route<'a>(
         binary_filtered = true;
     }
     RouteOutcome::NoMatch { binary_filtered }
+}
+
+/// Whether `rule`'s `match` covers `host` (`host:port`, the port 443 when
+/// absent), and its `scheme`, if any, is `scheme`. A `scheme` of `None` takes
+/// either.
+pub(crate) fn rule_covers_target(rule: &RouteRule, host: &str, scheme: Option<Scheme>) -> bool {
+    if let (Some(required), Some(scheme)) = (rule.scheme, scheme)
+        && required != scheme
+    {
+        return false;
+    }
+    let hostname = if host.starts_with('[') {
+        host.split(']')
+            .next()
+            .unwrap_or(host)
+            .trim_start_matches('[')
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    match &rule.matcher {
+        RouteMatcher::Domain(pattern) => domain_matches(pattern, hostname),
+        RouteMatcher::Cidr(cidr) => hostname
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| cidr.contains(&ip.to_canonical())),
+        RouteMatcher::CidrPort(cidr, pattern_port) => {
+            hostname
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| cidr.contains(&ip.to_canonical()))
+                && extract_port(host, 443) == *pattern_port
+        }
+        RouteMatcher::HostPort(pattern_host, pattern_port) => {
+            let target_hostname = extract_hostname(host).to_ascii_lowercase();
+            let target_port = extract_port(host, 443);
+            domain_matches(pattern_host, &target_hostname) && *pattern_port == target_port
+        }
+    }
 }
 
 /// A destination bound for a raw table, as one egress door knows it. The doors
@@ -1401,6 +1464,7 @@ mod tests {
             path: Some(path.to_string()),
             graphql: None,
             mcp: None,
+            ..Default::default()
         }
     }
 
@@ -1415,6 +1479,7 @@ mod tests {
                 arguments: vec![],
             }),
             mcp: None,
+            ..Default::default()
         }
     }
 
@@ -1964,6 +2029,102 @@ mod tests {
             let json = format!(
                 r#"[{{"match": "api.github.com", "verdict": "{verdict}", "transport": "direct", "refusal": {refusal}}}]"#
             );
+            assert!(parse_routes(&json).is_err(), "{why}: {json}");
+        }
+    }
+
+    #[test]
+    fn a_deny_rule_with_rules_refuses_calls_and_decides_no_destination() {
+        let routes = parse_routes(
+            r#"[{"match": "sts.amazonaws.com", "verdict": "deny", "transport": "direct",
+                 "refusal": {"reason": "refused-call", "note": "Refused by connector aws"},
+                 "rules": [{"headers": {"X-Amz-Target": "sts.AssumeRole*"}}]},
+                {"match": "*.amazonaws.com", "verdict": "allow", "transport": "direct"}]"#,
+        )
+        .unwrap();
+        assert!(crate::refused_call::is_refused_calls(&routes[0]));
+        assert_eq!(
+            routes[0].http_rules[0].headers,
+            Some([("X-Amz-Target".to_string(), "sts.AssumeRole*".to_string())].into())
+        );
+        match find_matching_route(&routes, "sts.amazonaws.com:443", Scheme::Https, None) {
+            RouteOutcome::Matched(rule) => assert_eq!(rule.verdict, Verdict::Allow),
+            other => panic!("expected the allow to decide the destination, got {other:?}"),
+        }
+        assert_eq!(
+            hostname_match(&routes, "sts.amazonaws.com"),
+            HostnameMatch::Allowed
+        );
+        assert_eq!(
+            hostname_match(&routes[..1], "sts.amazonaws.com"),
+            HostnameMatch::Unmatched
+        );
+    }
+
+    #[test]
+    fn a_deny_rule_with_no_rules_still_denies_its_destination() {
+        let routes =
+            parse_routes(r#"[{"match": "api.example", "verdict": "deny", "transport": "direct"}]"#)
+                .unwrap();
+        assert!(!crate::refused_call::is_refused_calls(&routes[0]));
+        assert!(matches!(
+            find_matching_route(&routes, "api.example:443", Scheme::Https, None),
+            RouteOutcome::Matched(rule) if rule.verdict == Verdict::Deny
+        ));
+    }
+
+    #[test]
+    fn a_refused_call_that_cannot_hold_fails_the_policy() {
+        for (route, why) in [
+            (
+                r#"{"verdict": "deny", "rules": [{}]}"#,
+                "a line that would refuse every request",
+            ),
+            (
+                r#"{"verdict": "deny", "rules": [{"method": "POST"}, {"ignoreCase": true}]}"#,
+                "a line with only ignoreCase",
+            ),
+            (
+                r#"{"verdict": "deny", "rules": [{"headers": {}}]}"#,
+                "a map with no name",
+            ),
+            (
+                r#"{"verdict": "deny", "rules": [{"path": "v1/keys"}]}"#,
+                "a path no request has",
+            ),
+            (
+                r#"{"verdict": "deny", "rules": [{"path": "/graphql", "graphql": {"operationType": "mutation"}}]}"#,
+                "a body field a refused call cannot read yet",
+            ),
+            (
+                r#"{"verdict": "deny", "binaries": ["/usr/bin/curl"], "rules": [{"method": "POST"}]}"#,
+                "a refused call holds for every program",
+            ),
+            (
+                r#"{"verdict": "deny", "rules": [{"method": "POST"}], "refusal": {"reason": "connector-elsewhere", "note": "elsewhere"}}"#,
+                "a refused call gives refused-call",
+            ),
+            (
+                r#"{"verdict": "deny", "refusal": {"reason": "refused-call", "note": "refused"}}"#,
+                "refused-call on a rule that refuses its destination",
+            ),
+            (
+                r#"{"verdict": "allow", "rules": [{"path": "/", "headers": {"X-A": "b"}}]}"#,
+                "headers on an allow line",
+            ),
+            (
+                r#"{"verdict": "allow", "rules": [{"path": "/", "query": {"a": "b"}}]}"#,
+                "query on an allow line",
+            ),
+            (
+                r#"{"verdict": "ask", "rules": [{"path": "/", "ignoreCase": true}]}"#,
+                "ignoreCase on an ask line",
+            ),
+        ] {
+            let mut route: serde_json::Value = serde_json::from_str(route).unwrap();
+            route["match"] = "api.example".into();
+            route["transport"] = "direct".into();
+            let json = serde_json::json!([route]).to_string();
             assert!(parse_routes(&json).is_err(), "{why}: {json}");
         }
     }
@@ -3617,6 +3778,7 @@ mod tests {
             path: None,
             graphql: None,
             mcp: None,
+            ..Default::default()
         }];
         assert!(allows(&rules, "GET", "/foo"));
         assert!(allows(&rules, "get", "/foo"));
@@ -3630,6 +3792,7 @@ mod tests {
             path: Some("/api/v1/*".to_string()),
             graphql: None,
             mcp: None,
+            ..Default::default()
         }];
         assert!(allows(&rules, "GET", "/api/v1/download"));
         assert!(allows(&rules, "POST", "/api/v1/upload"));
@@ -3643,6 +3806,7 @@ mod tests {
             path: Some("/api/v1/*".to_string()),
             graphql: None,
             mcp: None,
+            ..Default::default()
         }];
         assert!(allows(&rules, "GET", "/api/v1/download"));
         assert!(!allows(&rules, "POST", "/api/v1/download"));
@@ -3657,12 +3821,14 @@ mod tests {
                 path: Some("/api/v1/*".to_string()),
                 graphql: None,
                 mcp: None,
+                ..Default::default()
             },
             HttpRule {
                 method: Some("POST".to_string()),
                 path: Some("/api/v1/upload".to_string()),
                 graphql: None,
                 mcp: None,
+                ..Default::default()
             },
         ];
         assert!(allows(&rules, "GET", "/api/v1/download"));
@@ -3698,6 +3864,7 @@ mod tests {
             path: Some("/health".to_string()),
             graphql: None,
             mcp: None,
+            ..Default::default()
         }];
         assert!(allows(&rules, "GET", "/health"));
         assert!(allows(&rules, "POST", "/health"));
@@ -3744,6 +3911,7 @@ mod tests {
             path: Some("/repos/**".to_string()),
             graphql: None,
             mcp: None,
+            ..Default::default()
         }];
         assert!(allows(&rules, "GET", &normalize_path("/repos/v1/list")));
         assert!(!allows(

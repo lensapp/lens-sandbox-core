@@ -111,6 +111,7 @@ fn intercept(state: &Arc<ProxyState>) {
                 path: Some("/**".to_string()),
                 graphql: None,
                 mcp: None,
+                ..Default::default()
             }],
             scheme: None,
             binaries: None,

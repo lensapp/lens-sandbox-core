@@ -286,6 +286,7 @@ async fn run_on(
         path: Some("/v1/messages".to_string()),
         graphql: None,
         mcp: None,
+        ..Default::default()
     }];
     let ctx = MitmContext {
         injections: &front_injections,
