@@ -387,9 +387,12 @@ enum JsonMember {
 }
 
 /// The members of a body's top-level JSON object, each one written twice kept
-/// twice; none when the body is JSON but not an object; `None` when it is not
-/// JSON.
+/// twice; none when the body is empty or JSON but not an object; `None` when
+/// it is present and not JSON.
 fn json_members(body: &[u8]) -> Option<Vec<(String, JsonMember)>> {
+    if body.is_empty() {
+        return Some(Vec::new());
+    }
     use serde::Deserializer as _;
     let mut deserializer = serde_json::Deserializer::from_slice(body);
     let members = deserializer.deserialize_any(MembersVisitor).ok()?;
@@ -1135,7 +1138,7 @@ mod tests {
             decide(lines.clone(), FORM_POST, Body::Read(br#"[{"type":"x"}]"#)),
             Decision::Pass
         ));
-        for body in [&b"type=x"[..], b"", br#"{"type":"x"} {}"#] {
+        for body in [&b"type=x"[..], br#"{"type":"x"} {}"#] {
             assert_eq!(
                 refused(&decide(lines.clone(), FORM_POST, Body::Read(body))),
                 Some(Some(CouldNotCheck::Body(UnreadBody::NotFormat(
@@ -1349,5 +1352,33 @@ mod tests {
                 "{line:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_empty_body_holds_nothing_so_a_body_field_does_not_match() {
+        for line in [
+            serde_json::json!([{ "json": { "type": "*" } }]),
+            serde_json::json!([{ "form": { "a": "*" } }]),
+            serde_json::json!([{ "graphql": "*" }]),
+        ] {
+            for head in [FORM_POST, "GET /graphql HTTP/1.1"] {
+                assert!(
+                    matches!(decide(line.clone(), head, Body::Read(b"")), Decision::Pass),
+                    "{line} {head}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_get_that_names_a_persisted_query_alone_is_not_graphql() {
+        let lines = serde_json::json!([{ "graphql": "*" }]);
+        let head = "GET /graphql?extensions=%7B%22persistedQuery%22%3A%7B%22sha256Hash%22%3A%22abc%22%7D%7D HTTP/1.1";
+        assert_eq!(
+            refused(&decide(lines, head, Body::Read(b""))),
+            Some(Some(CouldNotCheck::Body(UnreadBody::NotFormat(
+                BodyFormat::Graphql
+            ))))
+        );
     }
 }

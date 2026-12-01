@@ -471,9 +471,12 @@ pub struct RouteRule {
     /// names, whatever `Content-Type` says, at most
     /// [`crate::http_body::MAX_REFUSED_CALL_BODY_BYTES`] once
     /// `Transfer-Encoding` is undone, never decompressed, and sent upstream
-    /// unchanged once read (a chunked body as one `Content-Length` body). A
-    /// body such a line cannot read is refused, and the body of the `403` says
-    /// why after the reason: `Could not check it: the body is over the limit`
+    /// unchanged once read (a chunked body as one `Content-Length` body). An
+    /// empty or missing body holds nothing: no field, no member, no root field
+    /// (nor does a `GET` with no `query` parameter), so a line that names one
+    /// does not match it. A body that is present but cannot be read is
+    /// refused, and the body of the `403` says why after the reason:
+    /// `Could not check it: the body is over the limit`
     /// (`body_too_large`), `the body is compressed` (`body_compressed`, a
     /// `Content-Encoding` other than `identity`), `the body is not JSON`,
     /// `GraphQL` or `a form` (`body_not_format`, a body that does not parse or a
