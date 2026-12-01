@@ -7007,12 +7007,15 @@ pub(crate) mod tests {
                 http_rules: vec![crate::policy_schema::HttpRule {
                     method: Some("POST".to_string()),
                     path: Some("/graphql".to_string()),
-                    graphql: Some(crate::policy_schema::GraphqlMatcher {
-                        operation_type: crate::policy_schema::GraphqlOperationTypeMatcher::Query,
-                        operation_name: None,
-                        fields: vec!["viewer".to_string()],
-                        arguments: vec![],
-                    }),
+                    graphql: Some(crate::policy_schema::GraphqlRule::Operation(
+                        crate::policy_schema::GraphqlMatcher {
+                            operation_type:
+                                crate::policy_schema::GraphqlOperationTypeMatcher::Query,
+                            operation_name: None,
+                            fields: vec!["viewer".to_string()],
+                            arguments: vec![],
+                        },
+                    )),
                     mcp: None,
                     ..Default::default()
                 }],

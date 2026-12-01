@@ -584,6 +584,9 @@ pub struct HttpRule {
     /// GraphQL operation this rule covers. Set it only for a GraphQL endpoint:
     /// the proxy then reads the request body, because a GraphQL request puts
     /// the operation there and every call looks like the same `POST /graphql`.
+    /// On an `allow` or `ask` line it is an object ([`GraphqlMatcher`]); on a
+    /// refused call it is a string ([`GraphqlRule::RootFields`]), and each form
+    /// is refused where the other belongs.
     ///
     /// A GraphQL rule is authoritative over the requests its `method` and
     /// `path` cover. Once one of them matches a request, only a GraphQL rule
@@ -612,7 +615,7 @@ pub struct HttpRule {
     /// refused: that door relays a response without reading it, so it cannot tell
     /// an accepted upgrade from a declined one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub graphql: Option<GraphqlMatcher>,
+    pub graphql: Option<GraphqlRule>,
 
     /// MCP operation this rule covers. Set it only for an MCP endpoint: the
     /// proxy then reads the request body, because an MCP request puts its method
@@ -636,6 +639,68 @@ pub struct HttpRule {
     /// WebSocket. Its streams are ordinary SSE responses to a `POST`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpMatcher>,
+}
+
+/// The `graphql` field of an [`HttpRule`]: a string on a refused call, an
+/// object on an `allow` or `ask` line. The route's verdict decides which one a
+/// line may carry; the loader refuses the other (see `crate::routing`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum GraphqlRule {
+    /// Refused calls only: a value pattern over each root field of the
+    /// request's GraphQL operations, written `<operation type>.<field>`
+    /// (`query.viewer`, `mutation.createIssue`, `mutation.*Token*`). The line
+    /// matches when any root field of any operation does. Fragment spreads and
+    /// inline fragments are expanded, an alias is not a field's name, and a
+    /// directive such as `@skip` is ignored.
+    RootFields(String),
+    /// `allow` and `ask` lines only: the operations the line admits.
+    Operation(GraphqlMatcher),
+}
+
+impl GraphqlRule {
+    /// The operations an `allow` or `ask` line admits, when this is that form.
+    pub fn operation(&self) -> Option<&GraphqlMatcher> {
+        match self {
+            Self::Operation(matcher) => Some(matcher),
+            Self::RootFields(_) => None,
+        }
+    }
+}
+
+impl From<GraphqlMatcher> for GraphqlRule {
+    fn from(matcher: GraphqlMatcher) -> Self {
+        Self::Operation(matcher)
+    }
+}
+
+/// A string is a refused call's pattern and anything else is read as a
+/// [`GraphqlMatcher`], so a misspelt key in an object keeps its own error
+/// rather than the bare "did not match any variant" of an untagged enum.
+impl<'de> Deserialize<'de> for GraphqlRule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RuleVisitor;
+        impl<'de> serde::de::Visitor<'de> for RuleVisitor {
+            type Value = GraphqlRule;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a root field pattern or a GraphQL operation object")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<GraphqlRule, E> {
+                Ok(GraphqlRule::RootFields(value.to_string()))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<GraphqlRule, A::Error> {
+                GraphqlMatcher::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(GraphqlRule::Operation)
+            }
+        }
+        deserializer.deserialize_any(RuleVisitor)
+    }
 }
 
 /// The GraphQL operations one [`HttpRule`] covers. Every field that is set must
@@ -1206,6 +1271,39 @@ pub fn generate_json_schema() -> schemars::Schema {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn graphql_is_a_root_field_pattern_as_a_string_and_an_operation_as_an_object() {
+        let line: HttpRule = serde_json::from_str(r#"{"graphql": "mutation.*Token*"}"#).unwrap();
+        assert_eq!(
+            line.graphql,
+            Some(GraphqlRule::RootFields("mutation.*Token*".to_string()))
+        );
+        let line: HttpRule =
+            serde_json::from_str(r#"{"graphql": {"operationType": "query"}}"#).unwrap();
+        assert_eq!(
+            line.graphql.as_ref().and_then(GraphqlRule::operation),
+            Some(&GraphqlMatcher {
+                operation_type: GraphqlOperationTypeMatcher::Query,
+                operation_name: None,
+                fields: Vec::new(),
+                arguments: Vec::new(),
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(&line).unwrap(),
+            serde_json::json!({"graphql": {"operationType": "query"}})
+        );
+    }
+
+    #[test]
+    fn a_misspelt_graphql_object_keeps_its_own_error() {
+        let err = serde_json::from_str::<HttpRule>(r#"{"graphql": {"operationTyp": "query"}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("operationTyp"), "{err}");
+        assert!(serde_json::from_str::<HttpRule>(r#"{"graphql": 3}"#).is_err());
+    }
 
     #[test]
     fn unarmed_domain_flags_empty_value_header_and_uri_only() {
