@@ -249,10 +249,12 @@ pub struct NetworkPolicy {
 /// want a `tcp` rule to bind by name.
 ///
 /// So a `tcp` allow turns off HTTP rules, credential injection, and inspection
-/// for the port it names — that is what asking for a raw splice means. Because
-/// every `tcp` rule carries a port, the two lists can describe the same host
-/// without colliding: `db.internal:5432` in `tcp` leaves `db.internal:443` to
-/// `http`. An overlap on the same port is allowed, and logged at load.
+/// for the port it names — that is what asking for a raw splice means. A `tcp`
+/// rule with a numbered port leaves every other port of its host to `http`:
+/// `db.internal:5432` in `tcp` leaves `db.internal:443` to `http`. A `tcp` allow
+/// that names every port (`db.internal:*`) takes every port of its host from
+/// `http`, so no `http` rule for that host applies. An overlap is allowed, and
+/// logged at load.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Egress {
