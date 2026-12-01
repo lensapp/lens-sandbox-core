@@ -432,6 +432,7 @@ pub async fn read_body_for_inspection<C>(
     header_str: &str,
     method: &str,
     framing: BodyFraming,
+    held: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, String>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -442,6 +443,7 @@ where
         header_str,
         framing,
         crate::http_body::MAX_JUDGED_BODY_BYTES,
+        held,
     )
     .await
 }
@@ -1002,6 +1004,7 @@ mod tests {
             &head,
             "POST",
             BodyFraming::Fixed(oversized as u64),
+            None,
         )
         .await
         .expect_err("a body over the limit must be refused");

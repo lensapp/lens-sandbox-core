@@ -40,6 +40,12 @@ pub const MAX_INSPECT_BYTES: usize = 64 * 1024;
 /// operator who could widen it could make every request cost what they liked.
 pub const MAX_JUDGED_BODY_BYTES: usize = 1024 * 1024;
 
+/// Largest request body a refused call reads (see [`crate::refused_call`]),
+/// once `Transfer-Encoding` is undone. It covers the largest request of the
+/// APIs a refused call is written for, Kubernetes's 3 MB, and bounds what the
+/// proxy holds; a body over it is refused by a line that needs it.
+pub const MAX_REFUSED_CALL_BODY_BYTES: usize = 4 * 1024 * 1024;
+
 /// Largest message head [`read_head`] will read. A head is metadata; one that
 /// keeps growing is a stream that will never reach its blank line.
 pub const MAX_HEAD_BYTES: usize = 64 * 1024;
@@ -526,16 +532,13 @@ pub fn reframe_head_as_content_length(head: &str, body_len: usize) -> String {
 /// does not undo and a format it does not split are refused rather than passed
 /// on unread.
 pub fn ensure_body_is_readable(header_block: &str) -> Result<(), String> {
+    if let Some(coding) = content_coding(header_block) {
+        return Err(format!(
+            "request body uses content-encoding {coding}, which the proxy does not decode"
+        ));
+    }
     for line in header_block.split("\r\n").skip(1) {
         let lower = line.to_ascii_lowercase();
-        if let Some(value) = lower.strip_prefix("content-encoding:") {
-            let coding = value.trim();
-            if !coding.is_empty() && coding != "identity" {
-                return Err(format!(
-                    "request body uses content-encoding {coding}, which the proxy does not decode"
-                ));
-            }
-        }
         if let Some(value) = lower.strip_prefix("content-type:")
             && value.trim_start().starts_with("multipart/")
         {
@@ -545,20 +548,39 @@ pub fn ensure_body_is_readable(header_block: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The first `Content-Encoding` of a request head other than `identity`,
+/// lowercased: a coding the proxy does not undo, so the body hides behind it.
+pub fn content_coding(header_block: &str) -> Option<String> {
+    header_block.split("\r\n").skip(1).find_map(|line| {
+        let lower = line.to_ascii_lowercase();
+        let coding = lower.strip_prefix("content-encoding:")?.trim().to_string();
+        (!coding.is_empty() && coding != "identity").then_some(coding)
+    })
+}
+
 /// Read a request body a door judges before it forwards anything.
 ///
 /// A body the proxy cannot read is refused, a client waiting on
 /// `Expect: 100-continue` is told to send, and at most `max` bytes are read.
+/// A body an earlier step already read, `held`, is judged in its place, by the
+/// same limit.
 pub async fn read_for_inspection<C>(
     client: &mut C,
     header_block: &str,
     framing: BodyFraming,
     max: usize,
+    held: Option<Vec<u8>>,
 ) -> Result<Vec<u8>, String>
 where
     C: AsyncRead + AsyncWrite + Unpin,
 {
     ensure_body_is_readable(header_block)?;
+    if let Some(body) = held {
+        if body.len() > max {
+            return Err(BodyReadError::TooLarge { limit: max }.to_string());
+        }
+        return Ok(body);
+    }
     answer_continue_if_expected(client, header_block).await?;
     read_body(client, framing, max)
         .await

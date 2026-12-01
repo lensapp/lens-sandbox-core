@@ -11,6 +11,13 @@
 //! separator: a service may decode it before it routes, and a refused call one
 //! reading could slip past would refuse nothing. The request itself goes
 //! upstream unchanged.
+//!
+//! A line that sets `form`, `json` or `graphql` reads the body too, but only
+//! once its other fields match: the door then reads it, at most
+//! [`crate::http_body::MAX_REFUSED_CALL_BODY_BYTES`] and never decompressed,
+//! and holds it for the rest of the request. A body such a line cannot read
+//! does not let the request through: the line refuses it, and says why
+//! ([`CouldNotCheck`]).
 
 use crate::routing::{GraphqlRule, HttpRule, RouteRule, Scheme, Verdict, glob_matches};
 
@@ -22,21 +29,32 @@ pub(crate) fn is_refused_calls(rule: &RouteRule) -> bool {
 
 /// Check one line of a refused-calls route whose `match` is `pattern`.
 pub(crate) fn check_line(line: &HttpRule, pattern: &str) -> Result<(), String> {
-    if line.graphql.is_some() || line.mcp.is_some() {
+    if line.mcp.is_some() {
         return Err(format!(
-            "a refused call on {pattern} sets graphql or mcp, which a refused call cannot read yet"
+            "a refused call on {pattern} sets mcp, which a refused call cannot read yet"
+        ));
+    }
+    if let Some(GraphqlRule::Operation(_)) = &line.graphql {
+        return Err(format!(
+            "a refused call on {pattern} sets graphql to an object; a refused call names root fields with a string such as \"mutation.createToken\""
         ));
     }
     if line.method.is_none()
         && line.path.is_none()
         && line.headers.is_none()
         && line.query.is_none()
+        && !reads_body(line)
     {
         return Err(format!(
-            "a refused call on {pattern} sets none of method, path, headers and query, so it would refuse every request"
+            "a refused call on {pattern} sets none of method, path, headers, query, form, json and graphql, so it would refuse every request"
         ));
     }
-    for (field, map) in [("headers", &line.headers), ("query", &line.query)] {
+    for (field, map) in [
+        ("headers", &line.headers),
+        ("query", &line.query),
+        ("form", &line.form),
+        ("json", &line.json),
+    ] {
         if map.as_ref().is_some_and(|names| names.is_empty()) {
             return Err(format!(
                 "a refused call on {pattern} sets {field} with no name"
@@ -56,9 +74,14 @@ pub(crate) fn check_line(line: &HttpRule, pattern: &str) -> Result<(), String> {
 /// Check a line of a route that is not a refused-calls route: the fields only
 /// a refused call reads are refused on it.
 pub(crate) fn check_not_refused_call_line(line: &HttpRule, pattern: &str) -> Result<(), String> {
-    if line.headers.is_some() || line.query.is_some() || line.ignore_case {
+    if line.headers.is_some()
+        || line.query.is_some()
+        || line.form.is_some()
+        || line.json.is_some()
+        || line.ignore_case
+    {
         return Err(format!(
-            "an HTTP rule on {pattern} sets headers, query or ignoreCase, which only a deny rule's refused calls read for now"
+            "an HTTP rule on {pattern} sets headers, query, form, json or ignoreCase, which only a deny rule's refused calls read for now"
         ));
     }
     if let Some(GraphqlRule::RootFields(_)) = &line.graphql {
@@ -97,6 +120,18 @@ impl<'a> ReadRequest<'a> {
         }
     }
 
+    /// Whether the request labels its body a GraphQL document
+    /// (`application/graphql`).
+    fn is_graphql_document(&self) -> bool {
+        self.headers.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("content-type")
+                && value
+                    .split(';')
+                    .next()
+                    .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/graphql"))
+        })
+    }
+
     fn path(&self) -> &'a str {
         self.target.split(['?', '#']).next().unwrap_or_default()
     }
@@ -127,24 +162,355 @@ fn origin_form(target: &str) -> &str {
     }
 }
 
-/// The first refused-calls route among `routes` whose destination covers
-/// `host` (`host:port`) for `scheme` and one of whose lines covers `request`.
-pub(crate) fn refusing_route<'r>(
+/// Whether `line` reads the body: it sets `form`, `json` or `graphql`.
+fn reads_body(line: &HttpRule) -> bool {
+    line.form.is_some() || line.json.is_some() || line.graphql.is_some()
+}
+
+/// Why a refused call could not check a request, which it then refuses. The
+/// words are for a person and may change; the code stays, for a script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CouldNotCheck {
+    /// A field of the line reads the body, and the body cannot be read.
+    Body(UnreadBody),
+}
+
+/// Why a body cannot be read for a refused call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnreadBody {
+    /// It is over [`crate::http_body::MAX_REFUSED_CALL_BODY_BYTES`].
+    TooLarge,
+    /// It has a `Content-Encoding` other than `identity`.
+    Compressed,
+    /// It is not in the format a field of the line reads.
+    NotFormat(BodyFormat),
+    /// The request upgrades its connection, so its body is the stream that
+    /// follows.
+    Stream,
+}
+
+/// The format a body field reads the body in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BodyFormat {
+    Json,
+    Graphql,
+    Form,
+}
+
+impl CouldNotCheck {
+    /// The reason in words, for the refusal a person reads.
+    pub(crate) fn words(self) -> &'static str {
+        match self {
+            Self::Body(UnreadBody::TooLarge) => "the body is over the limit",
+            Self::Body(UnreadBody::Compressed) => "the body is compressed",
+            Self::Body(UnreadBody::NotFormat(BodyFormat::Json)) => "the body is not JSON",
+            Self::Body(UnreadBody::NotFormat(BodyFormat::Graphql)) => "the body is not GraphQL",
+            Self::Body(UnreadBody::NotFormat(BodyFormat::Form)) => "the body is not a form",
+            Self::Body(UnreadBody::Stream) => "the body is a stream",
+        }
+    }
+
+    /// The reason's code, for the audit and a script.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Body(UnreadBody::TooLarge) => "body_too_large",
+            Self::Body(UnreadBody::Compressed) => "body_compressed",
+            Self::Body(UnreadBody::NotFormat(_)) => "body_not_format",
+            Self::Body(UnreadBody::Stream) => "body_stream",
+        }
+    }
+}
+
+/// The body of a request, as far as the door has read it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Body<'a> {
+    /// Still on the socket.
+    NotRead,
+    /// Read in full, `Transfer-Encoding` undone.
+    Read(&'a [u8]),
+    /// Not read, for this reason.
+    Unreadable(UnreadBody),
+}
+
+/// What the refused calls decide for a request.
+#[derive(Debug)]
+pub(crate) enum Decision<'r> {
+    /// No refused call covers it.
+    Pass,
+    /// A line whose other fields match reads the body, which is not read yet.
+    NeedsBody,
+    /// A line of `rule` refuses it; `unchecked` when the line could not read
+    /// what it needs.
+    Refuse {
+        rule: &'r RouteRule,
+        unchecked: Option<CouldNotCheck>,
+    },
+}
+
+/// What the refused-calls routes among `routes` whose destination covers
+/// `host` (`host:port`) for `scheme` decide for `request` with `body`. A line
+/// that covers the request refuses it before any that could not check it.
+pub(crate) fn check<'r>(
     routes: &'r [RouteRule],
     host: &str,
     scheme: Scheme,
     request: &ReadRequest<'_>,
-) -> Option<&'r RouteRule> {
-    routes
-        .iter()
-        .filter(|rule| is_refused_calls(rule))
-        .find(|rule| {
-            crate::routing::rule_covers_target(rule, host, Some(scheme))
-                && rule
-                    .http_rules
+    body: Body<'_>,
+) -> Decision<'r> {
+    let mut needs_body = false;
+    let mut unchecked = None;
+    let covering = routes.iter().filter(|rule| {
+        is_refused_calls(rule) && crate::routing::rule_covers_target(rule, host, Some(scheme))
+    });
+    for rule in covering {
+        for line in rule
+            .http_rules
+            .iter()
+            .filter(|line| line_covers(line, request))
+        {
+            match body_covers(line, request, body) {
+                Covers::Yes => {
+                    return Decision::Refuse {
+                        rule,
+                        unchecked: None,
+                    };
+                }
+                Covers::No => {}
+                Covers::NeedsBody => needs_body = true,
+                Covers::Unchecked(reason) => {
+                    unchecked.get_or_insert((rule, reason));
+                }
+            }
+        }
+    }
+    if needs_body {
+        return Decision::NeedsBody;
+    }
+    match unchecked {
+        Some((rule, reason)) => Decision::Refuse {
+            rule,
+            unchecked: Some(reason),
+        },
+        None => Decision::Pass,
+    }
+}
+
+/// Whether a line's body fields cover a request whose head it covers.
+enum Covers {
+    Yes,
+    No,
+    NeedsBody,
+    Unchecked(CouldNotCheck),
+}
+
+/// Whether the body fields of `line` cover `request` with `body`: every field
+/// it sets must. A field that does not match decides, whatever another could
+/// not read.
+fn body_covers(line: &HttpRule, request: &ReadRequest<'_>, body: Body<'_>) -> Covers {
+    if !reads_body(line) {
+        return Covers::Yes;
+    }
+    let bytes = match body {
+        Body::NotRead => return Covers::NeedsBody,
+        Body::Unreadable(reason) => return Covers::Unchecked(CouldNotCheck::Body(reason)),
+        Body::Read(bytes) => bytes,
+    };
+    let ignore_case = line.ignore_case;
+    let mut fields: Vec<Result<bool, CouldNotCheck>> = Vec::new();
+    if let Some(form) = &line.form {
+        fields.push(
+            form_fields(bytes)
+                .map(|carried| names_match(form, &carried, ignore_case))
+                .ok_or(CouldNotCheck::Body(UnreadBody::NotFormat(BodyFormat::Form))),
+        );
+    }
+    if let Some(json) = &line.json {
+        fields.push(
+            json_members(bytes)
+                .map(|carried| json_matches(json, &carried, ignore_case))
+                .ok_or(CouldNotCheck::Body(UnreadBody::NotFormat(BodyFormat::Json))),
+        );
+    }
+    if let Some(GraphqlRule::RootFields(pattern)) = &line.graphql {
+        fields.push(
+            crate::graphql::root_field_names(
+                request.method,
+                request.target,
+                request.is_graphql_document(),
+                bytes,
+            )
+            .map(|names| {
+                names
                     .iter()
-                    .any(|line| line_covers(line, request))
+                    .any(|name| value_matches(pattern, name, ignore_case))
+            })
+            .ok_or(CouldNotCheck::Body(UnreadBody::NotFormat(
+                BodyFormat::Graphql,
+            ))),
+        );
+    }
+    if fields.contains(&Ok(false)) {
+        return Covers::No;
+    }
+    match fields.into_iter().find_map(Result::err) {
+        Some(reason) => Covers::Unchecked(reason),
+        None => Covers::Yes,
+    }
+}
+
+/// Whether every name of `wanted` is carried with a value its pattern matches.
+fn names_match(
+    wanted: &std::collections::BTreeMap<String, String>,
+    carried: &[(String, String)],
+    ignore_case: bool,
+) -> bool {
+    wanted.iter().all(|(name, pattern)| {
+        carried
+            .iter()
+            .any(|(carried, value)| carried == name && value_matches(pattern, value, ignore_case))
+    })
+}
+
+/// The fields of a body read as a form, decoded as a query string is; `None`
+/// when the body is not text.
+fn form_fields(body: &[u8]) -> Option<Vec<(String, String)>> {
+    std::str::from_utf8(body).ok().map(query_params)
+}
+
+/// A member of a top-level JSON object, as a value pattern reads it.
+#[derive(Debug)]
+enum JsonMember {
+    /// A string by its text, or a number, `true`, `false` or `null` as written.
+    Text(String),
+    /// An object or an array, which only `*` matches.
+    Composite,
+}
+
+/// The members of a body's top-level JSON object, each one written twice kept
+/// twice; none when the body is JSON but not an object; `None` when it is not
+/// JSON.
+fn json_members(body: &[u8]) -> Option<Vec<(String, JsonMember)>> {
+    use serde::Deserializer as _;
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let members = deserializer.deserialize_any(MembersVisitor).ok()?;
+    deserializer.end().ok()?;
+    members
+        .into_iter()
+        .map(|(name, raw)| Some((name, json_member(raw.get())?)))
+        .collect()
+}
+
+/// One member's value as written.
+fn json_member(raw: &str) -> Option<JsonMember> {
+    match raw.as_bytes().first()? {
+        b'{' | b'[' => Some(JsonMember::Composite),
+        b'"' => serde_json::from_str(raw).ok().map(JsonMember::Text),
+        _ => Some(JsonMember::Text(raw.to_string())),
+    }
+}
+
+/// Reads a JSON value into the members of its top-level object, in order and
+/// with each member written twice kept twice.
+struct MembersVisitor;
+
+type RawMembers = Vec<(String, Box<serde_json::value::RawValue>)>;
+
+impl<'de> serde::de::Visitor<'de> for MembersVisitor {
+    type Value = RawMembers;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<RawMembers, A::Error> {
+        let mut members = Vec::new();
+        while let Some(member) = map.next_entry()? {
+            members.push(member);
+        }
+        Ok(members)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<RawMembers, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(Vec::new())
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<RawMembers, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<RawMembers, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<RawMembers, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<RawMembers, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<RawMembers, E> {
+        Ok(Vec::new())
+    }
+
+    fn visit_unit<E>(self) -> Result<RawMembers, E> {
+        Ok(Vec::new())
+    }
+}
+
+/// Whether every name of `wanted` is a member whose value its pattern matches.
+fn json_matches(
+    wanted: &std::collections::BTreeMap<String, String>,
+    members: &[(String, JsonMember)],
+    ignore_case: bool,
+) -> bool {
+    wanted.iter().all(|(name, pattern)| {
+        members.iter().any(|(member, value)| {
+            member == name
+                && match value {
+                    JsonMember::Text(text) => value_matches(pattern, text, ignore_case),
+                    JsonMember::Composite => pattern == "*",
+                }
         })
+    })
+}
+
+/// Read the body of the request whose head is `head` for a refused call: the
+/// bytes with `Transfer-Encoding` undone, or the reason they cannot be read,
+/// named before anything is read where the head says it. A client waiting on
+/// `Expect: 100-continue` is told to send. `Err` when the body ends early or
+/// its framing is broken.
+pub(crate) async fn read_body<C>(
+    client: &mut C,
+    head: &str,
+) -> Result<Result<Vec<u8>, UnreadBody>, String>
+where
+    C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use crate::http_body::{BodyFraming, BodyReadError, MAX_REFUSED_CALL_BODY_BYTES};
+    if crate::mitm::is_upgrade_request(head) {
+        return Ok(Err(UnreadBody::Stream));
+    }
+    if crate::http_body::content_coding(head).is_some() {
+        return Ok(Err(UnreadBody::Compressed));
+    }
+    let framing = crate::http_body::determine_body_framing(head);
+    if framing == BodyFraming::None {
+        return Ok(Ok(Vec::new()));
+    }
+    if let BodyFraming::Fixed(length) = framing
+        && length > MAX_REFUSED_CALL_BODY_BYTES as u64
+    {
+        return Ok(Err(UnreadBody::TooLarge));
+    }
+    crate::http_body::answer_continue_if_expected(client, head).await?;
+    match crate::http_body::read_body(client, framing, MAX_REFUSED_CALL_BODY_BYTES).await {
+        Ok(body) => Ok(Ok(body)),
+        Err(BodyReadError::TooLarge { .. }) => Ok(Err(UnreadBody::TooLarge)),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 /// Whether a refused-calls route among `routes` covers `host` (`host:port`),
@@ -615,6 +981,373 @@ mod tests {
             },
         ] {
             assert!(check_not_refused_call_line(&allow_line, "h").is_err());
+        }
+    }
+
+    fn routes(lines: serde_json::Value) -> Vec<RouteRule> {
+        crate::routing::parse_proxy_routes(&serde_json::json!([{
+            "match": "api.example",
+            "verdict": "deny",
+            "transport": "direct",
+            "rules": lines,
+        }]))
+        .unwrap()
+        .into_iter()
+        .map(|parsed| parsed.rule)
+        .collect()
+    }
+
+    /// What the refused calls `lines` decide for `head` with `body`.
+    fn decide(lines: serde_json::Value, head: &str, body: Body<'_>) -> Decision<'static> {
+        let routes: &'static [RouteRule] = Box::leak(routes(lines).into_boxed_slice());
+        check(
+            routes,
+            "api.example:443",
+            Scheme::Https,
+            &ReadRequest::from_head(head),
+            body,
+        )
+    }
+
+    fn refused(verdict: &Decision<'_>) -> Option<Option<CouldNotCheck>> {
+        match verdict {
+            Decision::Refuse { unchecked, .. } => Some(*unchecked),
+            _ => None,
+        }
+    }
+
+    const FORM_POST: &str = "POST /token HTTP/1.1\r\nHost: api.example";
+
+    #[test]
+    fn a_body_is_read_only_when_a_line_whose_other_fields_match_needs_it() {
+        let lines = serde_json::json!([{ "method": "POST", "form": { "grant_type": "client_credentials" } }]);
+        assert!(matches!(
+            decide(lines.clone(), FORM_POST, Body::NotRead),
+            Decision::NeedsBody
+        ));
+        assert!(matches!(
+            decide(lines.clone(), "GET /token HTTP/1.1", Body::NotRead),
+            Decision::Pass
+        ));
+        // A line with no body field refuses on the head alone, before any body.
+        let both = serde_json::json!([
+            { "method": "POST", "json": { "a": "b" } },
+            { "path": "/token" },
+        ]);
+        assert_eq!(refused(&decide(both, FORM_POST, Body::NotRead)), Some(None));
+    }
+
+    #[test]
+    fn a_form_field_is_read_from_the_body_whatever_its_content_type() {
+        let lines = serde_json::json!([{ "method": "POST", "form": { "grant_type": "client_credentials" } }]);
+        let head = "POST /token HTTP/1.1\r\nContent-Type: application/json";
+        let body = b"scope=a+b&grant_type=client%5Fcredentials";
+        assert_eq!(
+            refused(&decide(lines.clone(), head, Body::Read(body))),
+            Some(None)
+        );
+        assert!(matches!(
+            decide(lines.clone(), head, Body::Read(b"grant_type=refresh_token")),
+            Decision::Pass
+        ));
+        assert!(matches!(
+            decide(lines, head, Body::Read(b"")),
+            Decision::Pass
+        ));
+        let spaced = serde_json::json!([{ "form": { "scope": "a b" } }]);
+        assert!(refused(&decide(spaced, FORM_POST, Body::Read(b"scope=a+b"))).is_some());
+        let plus = serde_json::json!([{ "form": { "scope": "a+b" } }]);
+        assert!(refused(&decide(plus, FORM_POST, Body::Read(b"scope=a+b"))).is_some());
+    }
+
+    #[test]
+    fn a_form_field_carried_twice_is_refused_when_either_value_matches() {
+        let lines = serde_json::json!([{ "form": { "Action": "AssumeRole*" } }]);
+        let body = b"Action=GetCallerIdentity&Action=AssumeRoleWithSAML";
+        assert!(refused(&decide(lines, FORM_POST, Body::Read(body))).is_some());
+    }
+
+    #[test]
+    fn a_body_that_is_not_text_is_not_a_form() {
+        let lines = serde_json::json!([{ "form": { "a": "*" } }]);
+        assert_eq!(
+            refused(&decide(lines, FORM_POST, Body::Read(&[0xff, 0xfe]))),
+            Some(Some(CouldNotCheck::Body(UnreadBody::NotFormat(
+                BodyFormat::Form
+            ))))
+        );
+    }
+
+    #[test]
+    fn a_json_member_matches_a_string_by_its_text_and_a_scalar_as_written() {
+        let body: &[u8] =
+            br#"{"type":"kubernetes.io/service-account-token","n":1.0,"ok":true,"none":null,"s":"ab"}"#;
+        for (name, pattern, covers) in [
+            ("type", "kubernetes.io/service-account-*", true),
+            ("type", "Opaque", false),
+            ("n", "1.0", true),
+            ("n", "1", false),
+            ("ok", "true", true),
+            ("none", "null", true),
+            ("s", "ab", true),
+            ("missing", "*", false),
+        ] {
+            let lines = serde_json::json!([{ "json": { name: pattern } }]);
+            assert_eq!(
+                refused(&decide(lines, FORM_POST, Body::Read(body))).is_some(),
+                covers,
+                "{name}: {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_json_object_or_array_matches_only_a_star() {
+        let body: &[u8] = br#"{"o":{"a":1},"l":[1]}"#;
+        for (name, pattern, covers) in [
+            ("o", "*", true),
+            ("l", "*", true),
+            ("o", "{*", false),
+            ("l", "[1]", false),
+        ] {
+            let lines = serde_json::json!([{ "json": { name: pattern } }]);
+            assert_eq!(
+                refused(&decide(lines, FORM_POST, Body::Read(body))).is_some(),
+                covers,
+                "{name}: {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_json_member_written_twice_is_refused_when_either_value_matches() {
+        let lines = serde_json::json!([{ "json": { "type": "secret" } }]);
+        let body: &[u8] = br#"{"type":"secret","type":"harmless"}"#;
+        assert!(refused(&decide(lines.clone(), FORM_POST, Body::Read(body))).is_some());
+        let body: &[u8] = br#"{"type":"harmless","type":"secret"}"#;
+        assert!(refused(&decide(lines, FORM_POST, Body::Read(body))).is_some());
+    }
+
+    #[test]
+    fn a_body_that_is_json_but_no_object_carries_no_member_and_one_that_is_not_json_is_refused() {
+        let lines = serde_json::json!([{ "json": { "type": "*" } }]);
+        assert!(matches!(
+            decide(lines.clone(), FORM_POST, Body::Read(br#"[{"type":"x"}]"#)),
+            Decision::Pass
+        ));
+        for body in [&b"type=x"[..], b"", br#"{"type":"x"} {}"#] {
+            assert_eq!(
+                refused(&decide(lines.clone(), FORM_POST, Body::Read(body))),
+                Some(Some(CouldNotCheck::Body(UnreadBody::NotFormat(
+                    BodyFormat::Json
+                )))),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn a_graphql_line_matches_any_root_field_of_any_operation() {
+        let lines = serde_json::json!([{ "path": "/graphql", "graphql": "mutation.*Token*" }]);
+        let head = "POST /graphql HTTP/1.1";
+        let batch: &[u8] = br#"[{"query":"{ viewer }"},{"query":"mutation { t: createToken }"}]"#;
+        assert!(refused(&decide(lines.clone(), head, Body::Read(batch))).is_some());
+        let read: &[u8] = br#"{"query":"{ viewer }"}"#;
+        assert!(matches!(
+            decide(lines.clone(), head, Body::Read(read)),
+            Decision::Pass
+        ));
+        let document = "POST /graphql HTTP/1.1\r\ncontent-type: Application/GraphQL; charset=utf-8";
+        assert!(
+            refused(&decide(
+                lines.clone(),
+                document,
+                Body::Read(b"mutation { createToken }")
+            ))
+            .is_some()
+        );
+        let get = "GET /graphql?query=mutation%7BcreateToken%7D HTTP/1.1";
+        assert!(refused(&decide(lines.clone(), get, Body::Read(b""))).is_some());
+        let hash: &[u8] = br#"{"extensions":{"persistedQuery":{"version":1,"sha256Hash":"abc"}}}"#;
+        assert_eq!(
+            refused(&decide(lines, head, Body::Read(hash))),
+            Some(Some(CouldNotCheck::Body(UnreadBody::NotFormat(
+                BodyFormat::Graphql
+            ))))
+        );
+    }
+
+    #[test]
+    fn ignore_case_folds_the_values_a_body_field_reads() {
+        let lines = serde_json::json!([{ "json": { "type": "SECRET" }, "ignoreCase": true }]);
+        assert!(
+            refused(&decide(
+                lines,
+                FORM_POST,
+                Body::Read(br#"{"type":"secret"}"#)
+            ))
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn a_body_that_cannot_be_read_is_refused_with_its_reason_only_where_the_other_fields_match() {
+        let lines = serde_json::json!([{ "method": "POST", "json": { "type": "*" } }]);
+        for reason in [
+            UnreadBody::TooLarge,
+            UnreadBody::Compressed,
+            UnreadBody::Stream,
+        ] {
+            assert_eq!(
+                refused(&decide(lines.clone(), FORM_POST, Body::Unreadable(reason))),
+                Some(Some(CouldNotCheck::Body(reason)))
+            );
+            assert!(matches!(
+                decide(lines.clone(), "GET / HTTP/1.1", Body::Unreadable(reason)),
+                Decision::Pass
+            ));
+        }
+    }
+
+    #[test]
+    fn a_line_whose_readable_field_does_not_match_passes_whatever_another_could_not_read() {
+        let lines = serde_json::json!([{ "form": { "a": "b" }, "graphql": "mutation.*" }]);
+        assert!(matches!(
+            decide(lines, FORM_POST, Body::Read(b"a=c")),
+            Decision::Pass
+        ));
+    }
+
+    #[test]
+    fn a_line_that_matches_wins_over_one_that_could_not_check() {
+        let lines = serde_json::json!([
+            { "json": { "a": "*" } },
+            { "form": { "a": "b" } },
+        ]);
+        assert_eq!(
+            refused(&decide(lines, FORM_POST, Body::Read(b"a=b"))),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn each_reason_a_line_could_not_check_has_its_words_and_its_code() {
+        for (reason, words, code) in [
+            (
+                CouldNotCheck::Body(UnreadBody::TooLarge),
+                "the body is over the limit",
+                "body_too_large",
+            ),
+            (
+                CouldNotCheck::Body(UnreadBody::Compressed),
+                "the body is compressed",
+                "body_compressed",
+            ),
+            (
+                CouldNotCheck::Body(UnreadBody::NotFormat(BodyFormat::Json)),
+                "the body is not JSON",
+                "body_not_format",
+            ),
+            (
+                CouldNotCheck::Body(UnreadBody::NotFormat(BodyFormat::Graphql)),
+                "the body is not GraphQL",
+                "body_not_format",
+            ),
+            (
+                CouldNotCheck::Body(UnreadBody::NotFormat(BodyFormat::Form)),
+                "the body is not a form",
+                "body_not_format",
+            ),
+            (
+                CouldNotCheck::Body(UnreadBody::Stream),
+                "the body is a stream",
+                "body_stream",
+            ),
+        ] {
+            assert_eq!(reason.words(), words);
+            assert_eq!(reason.code(), code);
+        }
+    }
+
+    async fn read(
+        head: &str,
+        sent: &[u8],
+    ) -> (Result<Result<Vec<u8>, UnreadBody>, String>, Vec<u8>) {
+        let (mut proxy_side, mut client) = tokio::io::duplex(64 * 1024);
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        client.write_all(sent).await.unwrap();
+        client.shutdown().await.unwrap();
+        let result = read_body(&mut proxy_side, head).await;
+        drop(proxy_side);
+        let mut answered = Vec::new();
+        client.read_to_end(&mut answered).await.unwrap();
+        (result, answered)
+    }
+
+    #[tokio::test]
+    async fn a_chunked_body_is_read_decoded_and_a_waiting_client_is_told_to_send() {
+        let head = "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue";
+        let (body, answered) = read(head, b"3\r\na=b\r\n2\r\n&c\r\n0\r\n\r\n").await;
+        assert_eq!(body, Ok(Ok(b"a=b&c".to_vec())));
+        assert_eq!(answered, b"HTTP/1.1 100 Continue\r\n\r\n");
+    }
+
+    #[tokio::test]
+    async fn a_body_a_refused_call_cannot_read_is_named_before_it_is_read() {
+        let compressed = "POST / HTTP/1.1\r\nContent-Encoding: gzip\r\nContent-Length: 3";
+        assert_eq!(
+            read(compressed, b"abc").await.0,
+            Ok(Err(UnreadBody::Compressed))
+        );
+        let identity = "POST / HTTP/1.1\r\nContent-Encoding: identity\r\nContent-Length: 3";
+        assert_eq!(read(identity, b"abc").await.0, Ok(Ok(b"abc".to_vec())));
+        let upgrade = "GET / HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket";
+        assert_eq!(read(upgrade, b"").await.0, Ok(Err(UnreadBody::Stream)));
+        let large = format!(
+            "POST / HTTP/1.1\r\nContent-Length: {}",
+            crate::http_body::MAX_REFUSED_CALL_BODY_BYTES + 1
+        );
+        assert_eq!(read(&large, b"").await.0, Ok(Err(UnreadBody::TooLarge)));
+        let none = "GET / HTTP/1.1\r\nHost: h";
+        assert_eq!(read(none, b"").await.0, Ok(Ok(Vec::new())));
+    }
+
+    #[tokio::test]
+    async fn a_body_cut_short_is_an_error_not_a_reason() {
+        let short = "POST / HTTP/1.1\r\nContent-Length: 10";
+        assert!(read(short, b"abc").await.0.is_err());
+    }
+
+    #[test]
+    fn a_body_field_on_a_refused_call_holds_only_with_a_name() {
+        let pattern = "api.example";
+        for line in [
+            r#"{"form": {"a": "b"}}"#,
+            r#"{"json": {"a": "b"}}"#,
+            r#"{"graphql": "mutation.*"}"#,
+        ] {
+            let line: HttpRule = serde_json::from_str(line).unwrap();
+            assert!(check_line(&line, pattern).is_ok(), "{line:?}");
+        }
+        for line in [
+            r#"{"form": {}}"#,
+            r#"{"method": "POST", "json": {}}"#,
+            r#"{"graphql": {"operationType": "mutation"}}"#,
+            r#"{"path": "/mcp", "mcp": {"method": "tools/call"}}"#,
+        ] {
+            let line: HttpRule = serde_json::from_str(line).unwrap();
+            assert!(check_line(&line, pattern).is_err(), "{line:?}");
+        }
+        for line in [
+            r#"{"path": "/", "form": {"a": "b"}}"#,
+            r#"{"path": "/", "json": {"a": "b"}}"#,
+        ] {
+            let line: HttpRule = serde_json::from_str(line).unwrap();
+            assert!(
+                check_not_refused_call_line(&line, pattern).is_err(),
+                "{line:?}"
+            );
         }
     }
 }

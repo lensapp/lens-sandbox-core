@@ -536,6 +536,16 @@
       "description": "A request restriction within a route rule: the method and path it covers,\nand for a GraphQL endpoint the operation it covers.\n\nAn unknown key fails the policy. Every field here narrows what the rule\nadmits, so a key serde could not place is a narrowing that would go missing:\na misspelt `graphql` or `mcp` would leave the bare method and path behind as\nan unconditional allow.",
       "type": "object",
       "properties": {
+        "form": {
+          "description": "Refused calls only: each named field of the body read as a form\n(`application/x-www-form-urlencoded`), decoded as [`Self::query`] is,\nagainst a value pattern. At least one name.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "graphql": {
           "description": "GraphQL operation this rule covers. Set it only for a GraphQL endpoint:\nthe proxy then reads the request body, because a GraphQL request puts\nthe operation there and every call looks like the same `POST /graphql`.\nOn an `allow` or `ask` line it is an object ([`GraphqlMatcher`]); on a\nrefused call it is a string ([`GraphqlRule::RootFields`]), and each form\nis refused where the other belongs.\n\nA GraphQL rule is authoritative over the requests its `method` and\n`path` cover. Once one of them matches a request, only a GraphQL rule\ncan admit it — a rule with no `graphql` block does not apply, even if\nits method and path also match. Without that, a broad `POST /**` allow\nbeside a narrow GraphQL rule would leave the GraphQL rule with no\neffect.\n\nA request the proxy cannot read is denied, never passed on. This covers\na compressed or `multipart/*` body, a body above the inspection limit, a\ndocument that does not parse, and a persisted query that carries no\ndocument.\n\nA GraphQL rule also covers the WebSocket that carries subscriptions, on\nan `https` connection that the proxy terminates. A rule whose\n`operationType` is `subscription` or `*` is the only thing that grants a\n`Connection: upgrade`, because a GraphQL rule is the only one that can go\non judging what crosses the connection: every graphql-ws message the\nsandbox sends is matched against these same rules, and one that no rule\npermits closes the connection. A `query` rule that also matches the\nhandshake head grants nothing, so writing one for HTTP does not hand out a\nsocket by accident.\n\nThe handshake drops the client's compression offer, because a compressed\nframe hides the operation. Plain `ws://` through the forward proxy stays\nrefused: that door relays a response without reading it, so it cannot tell\nan accepted upgrade from a declined one.",
           "anyOf": [
@@ -561,6 +571,16 @@
           "description": "Refused calls only: match the path and every value of the line without\nregard to case. Default `false`.",
           "type": "boolean",
           "default": false
+        },
+        "json": {
+          "description": "Refused calls only: each named member of the body's top-level JSON\nobject against a value pattern. A string matches by its text; a number,\n`true`, `false` or `null` as it is written; an object or an array\nmatches no pattern but `*`. A member written twice matches when either\nvalue does; a body that is JSON but not an object carries no member. At\nleast one name.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
         },
         "mcp": {
           "description": "MCP operation this rule covers. Set it only for an MCP endpoint: the\nproxy then reads the request body, because an MCP request puts its method\nand its tool there and every call looks like the same `POST /mcp`.\n\nThis governs a remote MCP server only. A server the agent launches as a\nchild process speaks over its standard streams and never reaches this\nproxy, so no rule here can bound it.\n\nAn MCP rule is authoritative over the requests its `method` and `path`\ncover, exactly as [`Self::graphql`] is. The two cannot be combined, on one\nrule or on one route: two body grammars over one request have no defined\nwinner.\n\nA request the proxy cannot read is denied, never passed on. This covers a\ncompressed or `multipart/*` body, a body above\n[`crate::http_body::MAX_JUDGED_BODY_BYTES`], a body that is not one\nJSON-RPC object, and a body carrying a duplicate key.\n\nAn MCP rule never grants a `Connection: upgrade`, because MCP has no\nWebSocket. Its streams are ordinary SSE responses to a `POST`.",
@@ -967,7 +987,7 @@
           ]
         },
         "rules": {
-          "description": "HTTP-level rules, one line each. On an `allow` or `ask` rule, only the\nrequests a line covers are admitted (deny-by-default); absent or empty,\nevery request to the destination is.\n\nOn a `deny` rule, the lines are its **refused calls**: the rule refuses\nonly the requests a line covers, and takes no part in choosing the rule\nthat decides a destination. Every request any door reads to a\ndestination its `match` (and `scheme`) covers is checked against them\nbefore any other rule, whatever their order, and no `allow` lifts one.\nA destination a refused call covers always has its requests read: the\nproxy terminates TLS for it even where the rule that admits it does not\nset `tlsTerminate`. A refused request is answered `403` with\n`X-Sandbox-Blocked: refused-call`. A refused-calls rule may not carry\n`binaries`, and its `refusal`, if any, gives the reason `refused-call`.\nEach line sets at least one of `method`, `path`, `headers` and `query`;\n`graphql` and `mcp` are refused on it for now.",
+          "description": "HTTP-level rules, one line each. On an `allow` or `ask` rule, only the\nrequests a line covers are admitted (deny-by-default); absent or empty,\nevery request to the destination is.\n\nOn a `deny` rule, the lines are its **refused calls**: the rule refuses\nonly the requests a line covers, and takes no part in choosing the rule\nthat decides a destination. Every request any door reads to a\ndestination its `match` (and `scheme`) covers is checked against them\nbefore any other rule, whatever their order, and no `allow` lifts one.\nA destination a refused call covers always has its requests read: the\nproxy terminates TLS for it even where the rule that admits it does not\nset `tlsTerminate`. A refused request is answered `403` with\n`X-Sandbox-Blocked: refused-call`. A refused-calls rule may not carry\n`binaries`, and its `refusal`, if any, gives the reason `refused-call`.\nEach line sets at least one of `method`, `path`, `headers`, `query`,\n`form`, `json` and `graphql` (a string); `mcp` is refused on it for now.\n\nA line that sets `form`, `json` or `graphql` reads the body, and only\nonce its other fields match. The body is read in the format the field\nnames, whatever `Content-Type` says, at most\n[`crate::http_body::MAX_REFUSED_CALL_BODY_BYTES`] once\n`Transfer-Encoding` is undone, never decompressed, and sent upstream\nunchanged once read (a chunked body as one `Content-Length` body). A\nbody such a line cannot read is refused, and the body of the `403` says\nwhy after the reason: `Could not check it: the body is over the limit`\n(`body_too_large`), `the body is compressed` (`body_compressed`, a\n`Content-Encoding` other than `identity`), `the body is not JSON`,\n`GraphQL` or `a form` (`body_not_format`, a body that does not parse or a\npersisted query sent by its hash alone), or `the body is a stream`\n(`body_stream`, a request that upgrades its connection). The audit\ncarries the code as `metadata.unchecked`.",
           "type": "array",
           "default": [],
           "items": {

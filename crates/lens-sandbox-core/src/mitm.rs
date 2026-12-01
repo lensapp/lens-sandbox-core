@@ -1283,7 +1283,7 @@ impl RequestFacts<'_, '_> {
         C: AsyncWrite + Unpin,
     {
         let code = block.code();
-        self.record_refusal("refused_call", code, 403);
+        self.record("refused_call", block.audit_metadata(), 403);
         tls_client
             .write_all(&crate::blocked::response(
                 self.ctx.state.block_label(),
@@ -1319,15 +1319,29 @@ impl RequestFacts<'_, '_> {
     }
 
     fn record_refusal(&self, flag: &'static str, reason: &str, status: u16) {
+        self.record(flag, serde_json::json!({ "reason": reason }), status);
+    }
+
+    /// Record a refusal whose audit `metadata` names its reason, marked with
+    /// `flag`.
+    fn record(&self, flag: &'static str, metadata: serde_json::Value, status: u16) {
         tracing::info!(
             target_host = %self.target_host,
             method = %self.method,
             path = %self.path,
-            reason,
+            reason = metadata["reason"].as_str().unwrap_or_default(),
             status,
             "HTTP request refused"
         );
         if let Some(tx) = self.ctx.audit_tx {
+            let mut fields = serde_json::Map::new();
+            fields.insert("host".into(), self.target_host.into());
+            fields.insert("mitm".into(), true.into());
+            fields.insert("tunnel".into(), self.is_tunnel.into());
+            fields.insert(flag.into(), true.into());
+            if let serde_json::Value::Object(reason) = metadata {
+                fields.extend(reason);
+            }
             let event = serde_json::json!({
                 "type": "audit_event",
                 "source": "sandbox-proxy",
@@ -1337,13 +1351,7 @@ impl RequestFacts<'_, '_> {
                 "path": self.path,
                 "result": "failure",
                 "status_code": status,
-                "metadata": {
-                    "host": self.target_host,
-                    "mitm": true,
-                    "tunnel": self.is_tunnel,
-                    flag: true,
-                    "reason": reason,
-                }
+                "metadata": fields,
             });
             send_audit(tx, event, self.ctx.actor);
         }
@@ -1604,20 +1612,31 @@ where
     };
 
     // A refused call is checked before every other rule, on the request as the
-    // workload sent it (see `crate::refused_call`).
-    if let Some(block) = crate::proxy::refused_call(
+    // workload sent it (see `crate::refused_call`). A body it has to read stays
+    // held for the rest of the request.
+    let mut buffered_body: Option<Vec<u8>> = None;
+    let refused = crate::proxy::check_refused_calls(
         ctx.state,
         ctx.match_host,
         crate::routing::Scheme::Https,
         &header_str,
-    ) {
-        return Err(facts.refuse_call(&mut tls_client, block).await);
+        &mut tls_client,
+        &mut buffered_body,
+    )
+    .await;
+    match refused {
+        Ok(None) => {}
+        Ok(Some(block)) => return Err(facts.refuse_call(&mut tls_client, block).await),
+        Err(reason) => {
+            return Err(facts
+                .deny(&mut tls_client, "refused_call_unread", &reason)
+                .await);
+        }
     }
 
     // Enforce HTTP rules. A body-reading rule needs the body, which is still on
-    // the socket: both doors read the head one byte at a time, so nothing of the
-    // body has been consumed yet.
-    let mut buffered_body: Option<Vec<u8>> = None;
+    // the socket unless a refused call read it: both doors read the head one
+    // byte at a time, so nothing of the body has been consumed before.
     let mut graphql_frames: Vec<GraphqlMatcher> = Vec::new();
     let mut mcp_request: Option<crate::mcp::RequestInfo> = None;
     match crate::routing::classify_http_request(ctx.http_rules, method, path) {
@@ -1682,6 +1701,7 @@ where
                 &header_str,
                 method,
                 body_mode,
+                buffered_body.take(),
             )
             .await
             {
@@ -1714,6 +1734,7 @@ where
                 &header_str,
                 method,
                 body_mode,
+                buffered_body.take(),
             )
             .await
             {
@@ -1748,6 +1769,7 @@ where
                     &header_str,
                     body_mode,
                     crate::http_body::MAX_INSPECT_BYTES,
+                    None,
                 )
                 .await;
                 match read {
