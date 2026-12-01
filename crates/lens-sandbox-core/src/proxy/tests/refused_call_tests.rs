@@ -290,6 +290,32 @@ async fn a_plain_http_request_no_refused_call_covers_is_sent_alone() {
 }
 
 #[tokio::test]
+async fn a_plain_http_upgrade_to_a_host_a_refused_call_covers_is_refused() {
+    let (state, _audits, served) = refusing_proxy(false).await;
+    let (mut client, server) = socket_pair().await;
+    let head = format!(
+        "GET http://{HOST}/socket HTTP/1.1\r\nHost: {HOST}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    );
+    let handler_state = state.clone();
+    tokio::spawn(async move {
+        handle_http_forward(
+            server,
+            &format!("{HOST}:80"),
+            head.into_bytes(),
+            &handler_state,
+            &test_actor(),
+        )
+        .await
+    });
+    let mut answer = Vec::new();
+    let _ = client.read_to_end(&mut answer).await;
+    let answer = String::from_utf8(answer).unwrap();
+    // The stream after a 101 would carry requests no refused call reads.
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert_not_served(served).await;
+}
+
+#[tokio::test]
 async fn a_tcp_allow_never_splices_a_host_a_refused_call_covers() {
     let (state, mut audits, served) = refusing_proxy(true).await;
     let tcp = crate::routing::parse_tcp_egress(&serde_json::json!([

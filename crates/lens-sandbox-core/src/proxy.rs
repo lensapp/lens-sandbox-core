@@ -1433,21 +1433,28 @@ async fn handle_http_forward(
     // rest of it (`copy_bidirectional` below). So where rules apply, the client
     // must not keep the connection for a second request that nothing would
     // judge — `OneRequestOnly` makes the origin close after one response.
-    let reuse = if domain_http_rules.is_empty() {
-        Reuse::AsClientSent
-    } else {
+    // A refused call judges every request to its host, as a route's rules do.
+    let judged_per_request = !domain_http_rules.is_empty()
+        || crate::refused_call::covers_destination(
+            &state.policy.read().unwrap().routes,
+            target_host,
+            Some(Scheme::Http),
+        );
+    let reuse = if judged_per_request {
         Reuse::OneRequestOnly
+    } else {
+        Reuse::AsClientSent
     };
 
     // Forcing the origin to close is not enough on its own: an upgrade the
     // origin accepts with a 101 turns the rest of this connection into a pipe
     // that `copy_bidirectional` splices unread. Refuse it outright, as the TLS
     // door does, rather than depend on the origin declining.
-    if !domain_http_rules.is_empty() && crate::mitm::is_upgrade_request(&header_str) {
+    if judged_per_request && crate::mitm::is_upgrade_request(&header_str) {
         return refusal
             .deny(
                 &mut client,
-                "connection upgrade is not allowed on a route that carries HTTP rules",
+                "connection upgrade is not allowed on a route that carries HTTP rules or refused calls",
             )
             .await;
     }
