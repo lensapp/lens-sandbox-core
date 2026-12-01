@@ -535,3 +535,37 @@ async fn a_chunked_body_no_refused_call_covers_goes_upstream_whole() {
     );
     assert!(seen.ends_with("\r\n\r\n{\"type\":\"Opaque\"}"), "{seen}");
 }
+
+#[tokio::test]
+async fn a_bodiless_request_to_a_host_with_a_body_refused_call_goes_on() {
+    let routes = crate::routing::parse_proxy_routes(&serde_json::json!([
+        { "match": "*", "verdict": "allow", "transport": "direct" },
+        {
+            "match": HOST,
+            "verdict": "deny",
+            "transport": "direct",
+            "rules": [{ "json": { "type": "service-account-token" } }]
+        }
+    ]))
+    .unwrap()
+    .into_iter()
+    .map(|parsed| parsed.rule)
+    .collect();
+    let policy = NetworkPolicy {
+        routes,
+        default_verdict: Verdict::Deny,
+        default_transport: Transport::Direct,
+        ..Default::default()
+    };
+    let (state, mut audits, served) = proxy_under(true, policy).await;
+    let answer = through_connect(
+        &state,
+        &format!("GET /v1/secrets HTTP/1.1\r\nHost: {HOST}\r\n\r\n"),
+    )
+    .await;
+    assert!(answer.ends_with("ok"), "{answer}");
+    let seen = served.await.unwrap();
+    assert!(seen.starts_with("GET /v1/secrets HTTP/1.1\r\n"), "{seen}");
+    assert!(!seen.contains("Content-Length"), "{seen}");
+    assert!(refusal_audits(&mut audits).is_empty());
+}

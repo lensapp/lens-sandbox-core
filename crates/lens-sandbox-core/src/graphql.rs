@@ -681,7 +681,8 @@ fn unique_persisted_query_id(
 
 /// Every root field of every operation a request carries, each written
 /// `<operation type>.<field>`, as a refused call reads them; `None` when the
-/// request carries no GraphQL that can be read.
+/// request carries GraphQL that cannot be read. A request that carries none,
+/// an empty body and no `query` parameter, has no root field.
 ///
 /// A refused call reads the way that refuses, so this reads more than
 /// [`classify_request`] does: every operation of a document, whatever
@@ -689,7 +690,7 @@ fn unique_persisted_query_id(
 /// documents are the `query` of a JSON body or of each member of a JSON array
 /// body, the whole body when `as_graphql` (a `Content-Type` of
 /// `application/graphql`), and the `query` parameters of a `GET`. A persisted
-/// query sent by its hash alone names nothing, so it cannot be read.
+/// query sent by its hash or id alone names nothing, so it cannot be read.
 pub(crate) fn root_field_names(
     method: &str,
     raw_target: &str,
@@ -697,20 +698,29 @@ pub(crate) fn root_field_names(
     body: &[u8],
 ) -> Option<Vec<String>> {
     let mut documents = Vec::new();
-    let is_get = method.eq_ignore_ascii_case("GET");
-    if is_get {
+    if method.eq_ignore_ascii_case("GET") {
         let params = parse_query_params(raw_target).ok()?;
-        documents.extend(params.get("query").into_iter().flatten().cloned());
+        documents.extend(
+            params
+                .get("query")
+                .into_iter()
+                .flatten()
+                .filter(|document| !document.trim().is_empty())
+                .cloned(),
+        );
+        let persisted = ["extensions", "id", "documentId", "queryId"]
+            .iter()
+            .any(|key| params.contains_key(*key));
+        if documents.is_empty() && persisted {
+            return None;
+        }
     }
-    if !is_get || !body.is_empty() {
+    if !body.is_empty() {
         if as_graphql {
             documents.push(std::str::from_utf8(body).ok()?.to_string());
         } else {
             documents.extend(json_body_documents(body)?);
         }
-    }
-    if documents.is_empty() {
-        return None;
     }
     let mut names = Vec::new();
     for document in &documents {
@@ -1124,10 +1134,16 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_request_carries_no_root_field() {
+        assert_eq!(names("POST", "/graphql", false, ""), Some(Vec::new()));
+        assert_eq!(names("POST", "/graphql", true, ""), Some(Vec::new()));
+        assert_eq!(names("GET", "/graphql?x=1", false, ""), Some(Vec::new()));
+    }
+
+    #[test]
     fn a_request_whose_operations_cannot_be_read_is_not_graphql() {
         for (method, target, as_graphql, body) in [
             ("POST", "/graphql", false, "not json"),
-            ("POST", "/graphql", false, ""),
             ("POST", "/graphql", false, r#"{"query":"mutation {"}"#),
             (
                 "POST",
@@ -1138,7 +1154,7 @@ mod tests {
             ("POST", "/graphql", false, r#"[{"query":"{ a }"}, 3]"#),
             ("POST", "/graphql", false, "[]"),
             ("POST", "/graphql", true, "{"),
-            ("GET", "/graphql", false, ""),
+            ("GET", "/graphql?id=abc", false, ""),
         ] {
             assert_eq!(names(method, target, as_graphql, body), None, "{body}");
         }
