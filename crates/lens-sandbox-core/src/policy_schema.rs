@@ -296,8 +296,15 @@ pub struct TcpEgressRule {
     /// Destination as `ip:port`, `cidr:port`, or `hostname:port` (e.g.
     /// `10.20.5.10:6379`, `10.20.0.0/24:5432`, `[2001:db8::/32]:5432`,
     /// `db.internal:5432`). A port is **required** — a raw connection is spliced
-    /// opaquely with no inspection, so a portless "any port" grant would be too
-    /// broad; a pattern without a port is rejected and fails the policy closed.
+    /// opaquely with no inspection, so a pattern without a port is rejected and
+    /// fails the policy closed. Every port is written on purpose as `*`:
+    /// `*:*`, `db.internal:*`, `0.0.0.0/0:*`, `[::/0]:*` (an IPv6 address or
+    /// CIDR is bracketed, as with a numbered port).
+    ///
+    /// Rules are first-match in list order, whatever their port: a
+    /// `db.internal:443` rule decides port 443 only when it comes before
+    /// `db.internal:*`. No rule reaches an instance metadata or link-local
+    /// address, any-port rules included.
     ///
     /// IP/CIDR patterns match the resolved destination directly at connect
     /// time. Hostname patterns can only match via DNS forward-pinning: the DNS
@@ -341,7 +348,7 @@ pub struct UdpEgressRule {
     /// Destination as `ip:port`, `cidr:port`, or `hostname:port`. A port is
     /// **required**, exactly as in [`TcpEgressRule::match_pattern`], and for the
     /// same reason: a datagram is forwarded uninspected, so a portless grant
-    /// would be too broad.
+    /// would be too broad. Unlike there, every port (`:*`) is refused.
     ///
     /// Port `53` is refused. Every unmarked DNS datagram is claimed by the
     /// sandbox's own DNS stub before any rule here can see it, so such a rule

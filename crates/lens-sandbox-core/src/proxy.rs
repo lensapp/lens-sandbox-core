@@ -11710,6 +11710,94 @@ pub(crate) mod tests {
         );
     }
 
+    const EVERY_PORT_EVERYWHERE: &str = r#"[
+        {"match": "0.0.0.0/0:*", "verdict": "allow"},
+        {"match": "[::/0]:*", "verdict": "allow"},
+        {"match": "*:*", "verdict": "allow"}
+    ]"#;
+
+    #[tokio::test]
+    async fn no_any_port_tcp_rule_opens_the_metadata_floor() {
+        let (state, mut rx) = test_state();
+        install_tcp_rules(&state, EVERY_PORT_EVERYWHERE);
+        for dst in ["169.254.169.254:80", "168.63.129.16:8443"] {
+            let dst: SocketAddr = dst.parse().unwrap();
+            let (_client, server) = socket_pair().await;
+            serve_egress(server, dst, test_actor(), state.clone())
+                .await
+                .unwrap();
+            let events = drain_audit(&mut rx);
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["result"] == "failure"
+                        && e["metadata"]["reason"] == "instance-metadata"),
+                "{dst}: the floor must refuse it under an any-port allow; got {events:#?}"
+            );
+            assert!(
+                !events.iter().any(|e| e["result"] == "success"),
+                "{dst}: nothing may be spliced; got {events:#?}"
+            );
+        }
+        // A fresh state, so the audit dedup cannot fold this into the refusal above.
+        let (state, mut rx) = test_state();
+        install_tcp_rules(&state, EVERY_PORT_EVERYWHERE);
+        let response = proxy_door_answer(
+            &state,
+            b"CONNECT 168.63.129.16:8443 HTTP/1.1\r\nHost: 168.63.129.16:8443\r\n\r\n",
+        )
+        .await;
+        let events = drain_audit_lines(&mut rx);
+        assert_refused_as_instance_metadata(
+            &response,
+            &events,
+            "168.63.129.16",
+            "CONNECT under an any-port allow",
+        );
+    }
+
+    #[tokio::test]
+    async fn an_any_port_tcp_allow_splices_a_tls_connection_raw() {
+        // The tcp table decides before the protocol peek, so a TLS ClientHello
+        // on any port reaches the origin byte for byte instead of being MITM'd.
+        use tokio::io::AsyncReadExt;
+        let hello = b"\x16\x03\x01\x00\x05hello";
+        for target in ["203.0.113.7:443", "203.0.113.7:2222"] {
+            let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (state, mut rx) = test_state_on(TestNetwork::Reaching {
+                target: target.parse().unwrap(),
+                origin: origin.local_addr().unwrap(),
+            });
+            install_tcp_rules(&state, EVERY_PORT_EVERYWHERE);
+            tokio::spawn(async move {
+                let (mut conn, _) = origin.accept().await.unwrap();
+                let mut buf = [0u8; 10];
+                conn.read_exact(&mut buf).await.unwrap();
+                conn.write_all(&buf).await.unwrap();
+            });
+            let (mut client, server) = socket_pair().await;
+            let state_for_handler = state.clone();
+            let dst: SocketAddr = target.parse().unwrap();
+            tokio::spawn(async move {
+                serve_egress(server, dst, test_actor(), state_for_handler).await
+            });
+            client.write_all(hello).await.unwrap();
+            let mut echoed = [0u8; 10];
+            tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut echoed))
+                .await
+                .unwrap_or_else(|_| panic!("{target}: the origin answers through the splice"))
+                .unwrap();
+            assert_eq!(&echoed, hello, "{target}");
+            let events = drain_audit(&mut rx);
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e["result"] == "success" && e["action"] == format!("CONNECT {target}")),
+                "{target}: the splice is audited; got {events:#?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn an_admitted_https_request_whose_dial_fails_is_answered_with_502() {
         // The pipeline judged the request and then could not reach the origin;
