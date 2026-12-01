@@ -627,6 +627,7 @@ fn appsync_query_rule() -> Vec<HttpRule> {
             arguments: vec![],
         }),
         mcp: None,
+        ..Default::default()
     }]
 }
 

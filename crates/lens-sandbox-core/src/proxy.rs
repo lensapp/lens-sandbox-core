@@ -417,6 +417,17 @@ impl ProxyState {
         self.policy.read().unwrap().llm.claims_host(target_host)
     }
 
+    /// Whether a refused call covers this `https` host, so the connection has
+    /// to be intercepted for its requests to be checked (see
+    /// [`crate::refused_call`]).
+    pub(crate) fn intercept_for_refused_calls(&self, target_host: &str) -> bool {
+        crate::refused_call::covers_destination(
+            &self.policy.read().unwrap().routes,
+            target_host,
+            Some(Scheme::Https),
+        )
+    }
+
     /// Whether a token request to this host may be one the proxy answers, so
     /// the connection has to be intercepted for it to be answered.
     pub(crate) fn intercept_for_token_answer(&self, target_host: &str) -> bool {
@@ -549,6 +560,20 @@ pub(crate) fn destination_http_rules(
             Err(format!("no egress.http rule allows {authority}"))
         }
     }
+}
+
+/// The refusal of the request whose head is `head`, sent to `target_host`
+/// (`host:port`) over `scheme`, when one of the policy's refused calls covers it.
+pub(crate) fn refused_call(
+    state: &ProxyState,
+    target_host: &str,
+    scheme: Scheme,
+    head: &str,
+) -> Option<crate::blocked::BlockReason> {
+    let policy = state.policy.read().unwrap();
+    let request = crate::refused_call::ReadRequest::from_head(head);
+    crate::refused_call::refusing_route(&policy.routes, target_host, scheme, &request)
+        .map(|rule| crate::blocked::BlockReason::refused_call(rule.refusal.as_ref()))
 }
 
 /// Get or initialize the ephemeral CA for MITM TLS interception.
@@ -1327,6 +1352,21 @@ async fn handle_http_forward(
         return Err(e);
     }
 
+    // A refused call is checked before every other rule, the `egress.tcp`
+    // table's included: this door holds the head whatever is done with it.
+    if let Some(block) = refused_call(state, target_host, Scheme::Http, &header_str) {
+        tracing::info!(target = %target_host, method = %method, path = %raw_no_query, "HTTP forward proxy request is a refused call");
+        emit_policy_deny_http(
+            state,
+            target_host,
+            method,
+            raw_no_query,
+            block.code(),
+            actor,
+        );
+        return refusal.refuse(&mut client, block).await;
+    }
+
     // An `llm` route claims this request and this door cannot honour it: there is
     // no TLS session to redirect, and cleartext is no place to put a backend
     // credential anyway. Refusing is the whole point — passing it on would send
@@ -2060,7 +2100,9 @@ async fn handle_connect(
             // direct door makes it. In a sandbox it is there already — the
             // policy message that carries the `llm` block installs one with it —
             // and this only repairs a proxy that was given a route before one.
-            if state.intercept_for_llm(target_host) {
+            if state.intercept_for_llm(target_host)
+                || state.intercept_for_refused_calls(target_host)
+            {
                 get_or_init_ca(state)?;
             }
 
@@ -2396,6 +2438,7 @@ fn needs_interception(
         || state.intercept_for_unarmed(target_host)
         || state.intercept_for_llm(target_host)
         || state.intercept_for_token_answer(target_host)
+        || state.intercept_for_refused_calls(target_host)
         || state.aws_signer.matches(target_host)
 }
 
@@ -2449,6 +2492,23 @@ async fn handle_https_forward(
         client.write_all(BAD_REQUEST_RESPONSE).await?;
         return Err(format!("not an absolute https URL: {raw_url}").into());
     };
+
+    // A refused call is checked before every other rule, as on the plain
+    // `http://` door; the MITM checks a request this door hands it again.
+    if let Some(block) = refused_call(state, target_host, Scheme::Https, &header_str) {
+        let (method, _) = request_target(&header_str);
+        let seen = crate::blocked::SeenRequest::new(method, &path);
+        emit_refused_https(state, target_host, &block, Some(&seen), actor);
+        client
+            .write_all(&refusal_for_head(
+                state.block_label(),
+                block,
+                target_host,
+                &header_str,
+            ))
+            .await?;
+        return Ok(());
+    }
 
     // `egress.tcp` claims are final on every door — see `tcp_egress_verdict`.
     if let Some(decision) =
@@ -2832,7 +2892,8 @@ pub(crate) struct RawDecision {
     /// cannot leave a stale verdict wearing the current generation.
     pub(crate) generation: u64,
     /// Why a dialog is being raised, for the card to explain itself with: a rule
-    /// asked, or the protocol could not be classified.
+    /// asked, or the protocol could not be classified. On a deny that lifts a
+    /// refused call, [`TCP_LIFTS_REFUSED_CALL`], which its audit names.
     pub(crate) reason: &'static str,
     /// Whether the caller decided this, rather than the destination alone. Such
     /// a verdict is the asking process's and no other's, so nothing may reuse it
@@ -2864,7 +2925,38 @@ fn tcp_egress_verdict(
     // Rules and pins come from one snapshot (see `NetworkPolicy`), so a
     // connection never pairs new rules with a superseded policy's pins.
     let policy = state.policy.read().unwrap();
-    raw_egress_verdict(&policy, &policy.tcp_egress, hostname, port, caller)
+    let decision = raw_egress_verdict(&policy, &policy.tcp_egress, hostname, port, caller)?;
+    if decision.verdict != Verdict::Deny && splices_past_a_refused_call(&policy, hostname, port) {
+        return Some(RawDecision {
+            verdict: Verdict::Deny,
+            reason: TCP_LIFTS_REFUSED_CALL,
+            ..decision
+        });
+    }
+    Some(decision)
+}
+
+/// The audit reason of a raw splice refused because it would pass, unread, a
+/// destination a refused call covers.
+const TCP_LIFTS_REFUSED_CALL: &str = "tcp_lifts_refused_call";
+
+/// What the client of such a splice is told.
+const TCP_LIFTS_NOTE: &str =
+    "A tcp rule would pass this destination unread, past a refused call on it";
+
+/// Whether a raw splice to `hostname` (a name, or an address and the names live
+/// DNS pins bound to it) on `port` would pass a destination a refused call
+/// covers. A refused call cannot be checked on a stream nothing reads, so such
+/// a splice is refused; an address no pin names cannot be compared, and is not.
+fn splices_past_a_refused_call(policy: &NetworkPolicy, hostname: &str, port: u16) -> bool {
+    let covers = |name: &str| {
+        crate::refused_call::covers_destination(&policy.routes, &format!("{name}:{port}"), None)
+    };
+    if hostname.parse::<IpAddr>().is_ok() {
+        live_pinned_qnames(policy, hostname).into_iter().any(covers)
+    } else {
+        covers(hostname)
+    }
 }
 
 /// The `egress.udp` table's decision for one datagram's destination.
@@ -3375,6 +3467,12 @@ async fn raw_verdict_admits(
 ) -> Result<Gated, crate::blocked::BlockReason> {
     match decision.verdict {
         Verdict::Allow => Ok(Gated::NotAsked),
+        Verdict::Deny if decision.reason == TCP_LIFTS_REFUSED_CALL => {
+            emit_policy_deny_connect(state, target, TCP_LIFTS_REFUSED_CALL, actor);
+            Err(crate::blocked::BlockReason::RefusedCall {
+                note: Some(TCP_LIFTS_NOTE.to_string()),
+            })
+        }
         Verdict::Deny => {
             emit_policy_deny_connect(state, target, "policy-deny", actor);
             Err(crate::blocked::BlockReason::PolicyDeny)
@@ -3737,6 +3835,7 @@ async fn handle_transparent_tls(
         // as one here too. The other verdicts would have been spliced had the
         // pin been live, and the trail should say that is what they lost.
         let reason = match decision.verdict {
+            Verdict::Deny if decision.reason == TCP_LIFTS_REFUSED_CALL => TCP_LIFTS_REFUSED_CALL,
             Verdict::Deny => "policy-deny",
             _ => "egress-tcp-unpinned",
         };
@@ -4351,9 +4450,10 @@ pub(crate) fn emit_refused_https(
 ) {
     use crate::blocked::BlockReason;
     let reason = match reason {
-        BlockReason::PolicyDeny | BlockReason::BinaryNotAllowed | BlockReason::InstanceMetadata => {
-            Some(reason.code())
-        }
+        BlockReason::PolicyDeny
+        | BlockReason::BinaryNotAllowed
+        | BlockReason::InstanceMetadata
+        | BlockReason::RefusedCall { .. } => Some(reason.code()),
         BlockReason::ConnectorElsewhere { .. } => Some(BlockReason::PolicyDeny.code()),
         BlockReason::UpstreamPolicy => None,
         BlockReason::AskDeclined
@@ -4876,6 +4976,8 @@ pub(crate) mod tests {
     /// A `forward` route, end to end. Its own file: this one is long enough.
     #[path = "forward_tests.rs"]
     mod forward;
+    #[path = "refused_call_tests.rs"]
+    mod refused_call;
     #[path = "signed_door_tests.rs"]
     mod signed_door;
     use crate::blocked::BlockReason;
@@ -6905,6 +7007,7 @@ pub(crate) mod tests {
                         arguments: vec![],
                     }),
                     mcp: None,
+                    ..Default::default()
                 }],
                 scheme: None,
                 binaries: None,
@@ -6934,6 +7037,7 @@ pub(crate) mod tests {
                         uri: None,
                         arguments: Vec::new(),
                     }),
+                    ..Default::default()
                 }],
                 scheme: None,
                 binaries: None,
@@ -6981,6 +7085,7 @@ pub(crate) mod tests {
                 uri: None,
                 arguments: Vec::new(),
             }),
+            ..Default::default()
         };
         state
             .policy
@@ -11368,6 +11473,7 @@ pub(crate) mod tests {
                     path: Some("/v1/**".to_string()),
                     graphql: None,
                     mcp: None,
+                    ..Default::default()
                 }],
                 scheme: None,
                 binaries: None,

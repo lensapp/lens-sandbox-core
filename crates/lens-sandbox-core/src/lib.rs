@@ -77,6 +77,8 @@ pub mod protocol;
 pub mod proxy;
 pub mod pty;
 #[cfg(feature = "proxy")]
+pub(crate) mod refused_call;
+#[cfg(feature = "proxy")]
 pub mod resolver;
 #[cfg(feature = "proxy")]
 pub mod routing;

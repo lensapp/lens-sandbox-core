@@ -534,6 +534,21 @@
             }
           ]
         },
+        "headers": {
+          "description": "Refused calls only: each named header's value against a value pattern,\nthe name without regard to case. A value pattern is text in which `*`\nmatches any run of characters, the empty one included; without `*` it\nmatches only that exact value. A header the request does not carry\nmatches nothing, `*` included; one it carries more than once matches\nwhen any of its values does. At least one name.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "ignoreCase": {
+          "description": "Refused calls only: match the path and every value of the line without\nregard to case. Default `false`.",
+          "type": "boolean",
+          "default": false
+        },
         "mcp": {
           "description": "MCP operation this rule covers. Set it only for an MCP endpoint: the\nproxy then reads the request body, because an MCP request puts its method\nand its tool there and every call looks like the same `POST /mcp`.\n\nThis governs a remote MCP server only. A server the agent launches as a\nchild process speaks over its standard streams and never reaches this\nproxy, so no rule here can bound it.\n\nAn MCP rule is authoritative over the requests its `method` and `path`\ncover, exactly as [`Self::graphql`] is. The two cannot be combined, on one\nrule or on one route: two body grammars over one request have no defined\nwinner.\n\nA request the proxy cannot read is denied, never passed on. This covers a\ncompressed or `multipart/*` body, a body above\n[`crate::http_body::MAX_JUDGED_BODY_BYTES`], a body that is not one\nJSON-RPC object, and a body carrying a duplicate key.\n\nAn MCP rule never grants a `Connection: upgrade`, because MCP has no\nWebSocket. Its streams are ordinary SSE responses to a `POST`.",
           "anyOf": [
@@ -546,18 +561,28 @@
           ]
         },
         "method": {
-          "description": "HTTP method (GET, POST, * for any). Omit for any method.",
+          "description": "HTTP method (GET, POST, * for any). Omit for any method. On a refused\ncall the method is matched exactly, without regard to case.",
           "type": [
             "string",
             "null"
           ]
         },
         "path": {
-          "description": "URL path glob pattern (/api/v1/*, /health, ** for any). Omit for any path.",
+          "description": "URL path glob pattern (/api/v1/*, /health, ** for any). Omit for any path.\n\nOn a refused call it is a path pattern: cut into segments at `/`, `*`\nwithin a segment matches any run of characters (`*:generate*`), and `**`\nas a whole segment matches zero or more segments. It must start with\n`/`. The request's path is normalized first: percent-encoded unreserved\ncharacters decoded, other escapes in uppercase hex, `.` and `..`\nsegments removed, repeated `/` merged, and an encoded `/` kept in its\nsegment. It is matched a second time with each encoded `/` (and `\\`)\nread as a separator, and refused when either matches.",
           "type": [
             "string",
             "null"
           ]
+        },
+        "query": {
+          "description": "Refused calls only: each named parameter of the query string,\npercent-decoded (`+` read both as itself and as a space), against a\nvalue pattern, as [`Self::headers`] reads a header. At least one name.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false
@@ -873,6 +898,11 @@
           "description": "`connector-elsewhere`: a connector the sandbox was granted serves the\ndestination, and its connection works only somewhere else.",
           "type": "string",
           "const": "connector-elsewhere"
+        },
+        {
+          "description": "`refused-call`: the request is one of a `deny` rule's refused calls.\nOnly a `deny` rule with `rules` gives it, and such a rule gives no other.",
+          "type": "string",
+          "const": "refused-call"
         }
       ]
     },
@@ -924,7 +954,7 @@
           ]
         },
         "rules": {
-          "description": "HTTP-level rules. When present, only matching requests are allowed (deny-by-default).\nWhen absent or empty, all HTTP requests to this destination are allowed.",
+          "description": "HTTP-level rules, one line each. On an `allow` or `ask` rule, only the\nrequests a line covers are admitted (deny-by-default); absent or empty,\nevery request to the destination is.\n\nOn a `deny` rule, the lines are its **refused calls**: the rule refuses\nonly the requests a line covers, and takes no part in choosing the rule\nthat decides a destination. Every request any door reads to a\ndestination its `match` (and `scheme`) covers is checked against them\nbefore any other rule, whatever their order, and no `allow` lifts one.\nA destination a refused call covers always has its requests read: the\nproxy terminates TLS for it even where the rule that admits it does not\nset `tlsTerminate`. A refused request is answered `403` with\n`X-Sandbox-Blocked: refused-call`. A refused-calls rule may not carry\n`binaries`, and its `refusal`, if any, gives the reason `refused-call`.\nEach line sets at least one of `method`, `path`, `headers` and `query`;\n`graphql` and `mcp` are refused on it for now.",
           "type": "array",
           "default": [],
           "items": {

@@ -1272,6 +1272,32 @@ impl RequestFacts<'_, '_> {
         code.into()
     }
 
+    /// Refuse a request one of the policy's refused calls covers: record it
+    /// under the reason `refused-call`, tell the client, and end the session.
+    async fn refuse_call<C>(
+        &self,
+        tls_client: &mut C,
+        block: crate::blocked::BlockReason,
+    ) -> Box<dyn std::error::Error + Send + Sync>
+    where
+        C: AsyncWrite + Unpin,
+    {
+        let code = block.code();
+        self.record_refusal("refused_call", code, 403);
+        tls_client
+            .write_all(&crate::blocked::response(
+                self.ctx.state.block_label(),
+                block,
+                self.method,
+                self.target_host,
+                self.path,
+            ))
+            .await
+            .ok();
+        tls_client.shutdown().await.ok();
+        code.into()
+    }
+
     /// Refuse this request with the status the signer gave, as AWS itself
     /// would answer a request it cannot authenticate.
     async fn refuse_signing<C>(
@@ -1576,6 +1602,17 @@ where
         head: &header_str,
         is_tunnel,
     };
+
+    // A refused call is checked before every other rule, on the request as the
+    // workload sent it (see `crate::refused_call`).
+    if let Some(block) = crate::proxy::refused_call(
+        ctx.state,
+        ctx.match_host,
+        crate::routing::Scheme::Https,
+        &header_str,
+    ) {
+        return Err(facts.refuse_call(&mut tls_client, block).await);
+    }
 
     // Enforce HTTP rules. A body-reading rule needs the body, which is still on
     // the socket: both doors read the head one byte at a time, so nothing of the
@@ -4341,6 +4378,7 @@ mod tests {
             path: Some("/api/v1/*".to_string()),
             graphql: None,
             mcp: None,
+            ..Default::default()
         }];
         let (_headers, response, audits) = run_mitm_harness_with_rules(
             vec![],
@@ -4361,6 +4399,7 @@ mod tests {
             path: Some("/api/v1/*".to_string()),
             graphql: None,
             mcp: None,
+            ..Default::default()
         }];
         let (_err, response, audits) = run_mitm_harness_with_rules(
             vec![],
@@ -4392,6 +4431,7 @@ mod tests {
             path: Some("/api/**".to_string()),
             graphql: None,
             mcp: None,
+            ..Default::default()
         }];
         let (_err, response, audits) = run_mitm_harness_with_rules(
             vec![],
@@ -4415,6 +4455,7 @@ mod tests {
             path: Some("/api/v1/*".to_string()),
             graphql: None,
             mcp: None,
+            ..Default::default()
         }];
         let (_headers, response, audits) = run_mitm_harness_with_rules(
             vec![],
@@ -4438,6 +4479,7 @@ mod tests {
             path: None,
             graphql: None,
             mcp: None,
+            ..Default::default()
         }];
         let (headers, response, _audits) = run_mitm_harness_with_rules(
             vec![CredentialInjection {
@@ -4593,6 +4635,7 @@ mod tests {
             path: Some("/bot/*/sendMessage".into()),
             graphql: None,
             mcp: None,
+            ..Default::default()
         }];
         let placeholders = vec![("__lens_cred:tg__".to_string(), "123456:ABC-DEF".to_string())];
         let (headers, response, _audits) = run_mitm_harness_full(
@@ -4621,6 +4664,7 @@ mod tests {
             path: Some("/bot/*/sendMessage".into()),
             graphql: None,
             mcp: None,
+            ..Default::default()
         }];
         let placeholders = vec![(
             "__lens_cred:tg__".to_string(),
@@ -5009,6 +5053,7 @@ mod tests {
                 uri: None,
                 arguments: Vec::new(),
             }),
+            ..Default::default()
         }]
     }
 
@@ -5088,6 +5133,7 @@ mod tests {
                 uri: None,
                 arguments: Vec::new(),
             }),
+            ..Default::default()
         }];
         let (_err, response, audits) =
             run_mitm_harness_with_rules(vec![], rules, request, true).await;
@@ -5116,6 +5162,7 @@ mod tests {
                     uri: None,
                     arguments: Vec::new(),
                 }),
+                ..Default::default()
             },
             HttpRule {
                 method: Some("POST".to_string()),
@@ -5127,6 +5174,7 @@ mod tests {
                     uri: None,
                     arguments: Vec::new(),
                 }),
+                ..Default::default()
             },
         ];
         let body = r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"write_file"}}"#;
@@ -5180,6 +5228,7 @@ mod tests {
                 uri: None,
                 arguments: Vec::new(),
             }),
+            ..Default::default()
         };
         let rules = vec![
             rule(format!("/mcp/{placeholder}"), "*"),
@@ -5225,6 +5274,7 @@ mod tests {
                 path: Some(format!("/mcp/{placeholder}")),
                 graphql: None,
                 mcp: None,
+                ..Default::default()
             },
             HttpRule {
                 method: Some("POST".to_string()),
@@ -5236,6 +5286,7 @@ mod tests {
                     uri: None,
                     arguments: Vec::new(),
                 }),
+                ..Default::default()
             },
         ];
         let body = r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"read_file"}}"#;
@@ -5312,6 +5363,7 @@ mod tests {
                 arguments: vec![],
             }),
             mcp: None,
+            ..Default::default()
         }]
     }
 
@@ -5385,6 +5437,7 @@ mod tests {
                 }],
             }),
             mcp: None,
+            ..Default::default()
         }]
     }
 
@@ -5494,6 +5547,7 @@ mod tests {
             path: Some("/api/v1/*".to_string()),
             graphql: None,
             mcp: None,
+            ..Default::default()
         }];
         let (_err, response, audits) =
             run_mitm_harness_with_rules(vec![], rules, request, true).await;
@@ -5531,6 +5585,7 @@ mod tests {
                 arguments: vec![],
             }),
             mcp: None,
+            ..Default::default()
         }]
     }
 
@@ -5581,6 +5636,7 @@ mod tests {
             path: Some("/**".to_string()),
             graphql: None,
             mcp: None,
+            ..Default::default()
         });
         let body = r#"{"query":"mutation { deleteRepository(id:\"x\") { id } }"}"#;
         let request: &'static [u8] = Box::leak(graphql_request(body).into_boxed_slice());
@@ -5601,6 +5657,7 @@ mod tests {
             path: Some("/rest/**".to_string()),
             graphql: None,
             mcp: None,
+            ..Default::default()
         });
         let request: &'static [u8] =
             b"POST /rest/things HTTP/1.1\r\nHost: test.example.com\r\nContent-Length: 2\r\n\r\n{}";
@@ -5871,6 +5928,7 @@ mod tests {
             path: Some("/graphql".to_string()),
             graphql: Some(graphql_subscription_rule()),
             mcp: None,
+            ..Default::default()
         }];
         let (upstream_saw, response, _audits) =
             run_mitm_harness_with_rules(vec![], rules, WS_HANDSHAKE, true).await;
@@ -5910,6 +5968,7 @@ mod tests {
                 arguments: vec![],
             }),
             mcp: None,
+            ..Default::default()
         }];
         let (upstream_saw, response, _audits) =
             run_mitm_harness_with_rules(vec![], rules, WS_HANDSHAKE, true).await;
@@ -5936,6 +5995,7 @@ mod tests {
                 path: Some(format!("/graphql/{placeholder}")),
                 graphql: Some(graphql_subscription_rule()),
                 mcp: None,
+                ..Default::default()
             },
             HttpRule {
                 method: Some("GET".to_string()),
@@ -5947,6 +6007,7 @@ mod tests {
                     arguments: vec![],
                 }),
                 mcp: None,
+                ..Default::default()
             },
         ];
         let request: &[u8] = Box::leak(
@@ -5994,6 +6055,7 @@ mod tests {
             path: Some("/graphql".to_string()),
             graphql: Some(graphql_subscription_rule()),
             mcp: None,
+            ..Default::default()
         }];
         let request: &[u8] = b"GET /graphql HTTP/1.1\r\nHost: test.example.com\r\n\
             Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\

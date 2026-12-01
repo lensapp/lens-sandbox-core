@@ -52,6 +52,9 @@ pub(crate) enum BlockReason {
     /// The destination is on the metadata floor, a link-local address or an
     /// instance metadata service, which no rule opens.
     InstanceMetadata,
+    /// The request is one of a `deny` rule's refused calls (see
+    /// [`crate::refused_call`]); `note`, from the rule's refusal, says whose.
+    RefusedCall { note: Option<String> },
 }
 
 impl BlockReason {
@@ -67,6 +70,7 @@ impl BlockReason {
             Self::PlaceholderOffHost { .. } => "placeholder-off-host",
             Self::PlaceholderNoGrant => "placeholder-no-grant",
             Self::InstanceMetadata => "instance-metadata",
+            Self::RefusedCall { .. } => "refused-call",
         }
     }
 
@@ -79,7 +83,16 @@ impl BlockReason {
                 RefusalReason::ConnectorElsewhere => Self::ConnectorElsewhere {
                     note: refusal.note.clone(),
                 },
+                RefusalReason::RefusedCall => Self::refused_call(Some(refusal)),
             },
+        }
+    }
+
+    /// The refusal of a request a refused-calls rule covers, with the note of
+    /// the rule's refusal when it gives one.
+    pub(crate) fn refused_call(refusal: Option<&crate::policy_schema::Refusal>) -> Self {
+        Self::RefusedCall {
+            note: refusal.map(|refusal| refusal.note.clone()),
         }
     }
 
@@ -105,6 +118,7 @@ impl BlockReason {
     fn note(&self) -> Option<&str> {
         match self {
             Self::ConnectorElsewhere { note } | Self::PlaceholderOffHost { note } => Some(note),
+            Self::RefusedCall { note } => note.as_deref(),
             Self::PlaceholderNoGrant => {
                 Some("The placeholder it carries matches no current grant: the grant is gone")
             }
@@ -484,11 +498,48 @@ pub(crate) mod tests {
             ),
             (BlockReason::PlaceholderNoGrant, "placeholder-no-grant"),
             (BlockReason::InstanceMetadata, "instance-metadata"),
+            (BlockReason::RefusedCall { note: None }, "refused-call"),
         ] {
             let text = String::from_utf8(response(None, reason, "GET", "h.example", "/")).unwrap();
             assert_eq!(parse(&text).1, Some(code));
             assert!(text.contains(&format!("(reason: {code})")));
         }
+    }
+
+    #[test]
+    fn a_refused_call_names_its_request_and_says_a_note_only_when_given() {
+        let bare = String::from_utf8(response(
+            None,
+            BlockReason::refused_call(None),
+            "POST",
+            "sts.amazonaws.com:443",
+            "/?Action=AssumeRole",
+        ))
+        .unwrap();
+        assert_blocked(
+            &bare,
+            BlockReason::RefusedCall { note: None },
+            "Blocked by sandbox egress policy: POST sts.amazonaws.com/ (reason: refused-call). \
+             This is not a response from sts.amazonaws.com.",
+        );
+        let refusal = crate::policy_schema::Refusal {
+            reason: crate::policy_schema::RefusalReason::RefusedCall,
+            note: "Refused by connector aws: calls that return real credentials".to_string(),
+        };
+        let noted = String::from_utf8(response(
+            None,
+            BlockReason::of_rule(Some(&refusal)),
+            "POST",
+            "sts.amazonaws.com:443",
+            "/",
+        ))
+        .unwrap();
+        assert_eq!(
+            parse(&noted).2,
+            "Blocked by sandbox egress policy: POST sts.amazonaws.com/ (reason: refused-call). \
+             Refused by connector aws: calls that return real credentials. \
+             This is not a response from sts.amazonaws.com."
+        );
     }
 
     #[test]
