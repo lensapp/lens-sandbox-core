@@ -473,7 +473,7 @@ pub struct RouteRule {
     /// `Transfer-Encoding` is undone, never decompressed, and sent upstream
     /// unchanged once read (a chunked body as one `Content-Length` body). An
     /// empty or missing body holds nothing: no field, no member, no root field
-    /// (nor does a `GET` with no `query` parameter), so a line that names one
+    /// (nor does a URL with no `query` parameter), so a line that names one
     /// does not match it. A body that is present but cannot be read is
     /// refused, and the body of the `403` says why after the reason:
     /// `Could not check it: the body is over the limit`
@@ -685,7 +685,8 @@ pub enum GraphqlRule {
     /// (`query.viewer`, `mutation.createIssue`, `mutation.*Token*`). The line
     /// matches when any root field of any operation does. Fragment spreads and
     /// inline fragments are expanded, an alias is not a field's name, and a
-    /// directive such as `@skip` is ignored.
+    /// directive such as `@skip` is ignored. The operations are read from the
+    /// `query` parameters of the URL, on every method, and from the body.
     RootFields(String),
     /// `allow` and `ask` lines only: the operations the line admits.
     Operation(GraphqlMatcher),

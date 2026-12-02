@@ -333,20 +333,15 @@ fn body_covers(line: &HttpRule, request: &ReadRequest<'_>, body: Body<'_>) -> Co
     }
     if let Some(GraphqlRule::RootFields(pattern)) = &line.graphql {
         fields.push(
-            crate::graphql::root_field_names(
-                request.method,
-                request.target,
-                request.is_graphql_document(),
-                bytes,
-            )
-            .map(|names| {
-                names
-                    .iter()
-                    .any(|name| value_matches(pattern, name, ignore_case))
-            })
-            .ok_or(CouldNotCheck::Body(UnreadBody::NotFormat(
-                BodyFormat::Graphql,
-            ))),
+            crate::graphql::root_field_names(request.target, request.is_graphql_document(), bytes)
+                .map(|names| {
+                    names
+                        .iter()
+                        .any(|name| value_matches(pattern, name, ignore_case))
+                })
+                .ok_or(CouldNotCheck::Body(UnreadBody::NotFormat(
+                    BodyFormat::Graphql,
+                ))),
         );
     }
     if fields.contains(&Ok(false)) {
@@ -1376,6 +1371,33 @@ mod tests {
         let head = "GET /graphql?extensions=%7B%22persistedQuery%22%3A%7B%22sha256Hash%22%3A%22abc%22%7D%7D HTTP/1.1";
         assert_eq!(
             refused(&decide(lines, head, Body::Read(b""))),
+            Some(Some(CouldNotCheck::Body(UnreadBody::NotFormat(
+                BodyFormat::Graphql
+            ))))
+        );
+    }
+
+    #[test]
+    fn a_graphql_line_reads_the_query_parameter_of_any_method() {
+        let lines = serde_json::json!([{ "path": "/graphql", "graphql": "mutation.createToken" }]);
+        let post = "POST /graphql?query=mutation%7BcreateToken%7D HTTP/1.1";
+        assert_eq!(
+            refused(&decide(lines.clone(), post, Body::Read(b""))),
+            Some(None)
+        );
+        let viewer: &[u8] = br#"{"query":"{ viewer }"}"#;
+        assert_eq!(
+            refused(&decide(lines.clone(), post, Body::Read(viewer))),
+            Some(None)
+        );
+        let allowed = "POST /graphql?query=%7Bviewer%7D HTTP/1.1";
+        assert!(matches!(
+            decide(lines.clone(), allowed, Body::Read(viewer)),
+            Decision::Pass
+        ));
+        let malformed = "POST /graphql?query=%zz HTTP/1.1";
+        assert_eq!(
+            refused(&decide(lines, malformed, Body::Read(viewer))),
             Some(Some(CouldNotCheck::Body(UnreadBody::NotFormat(
                 BodyFormat::Graphql
             ))))
