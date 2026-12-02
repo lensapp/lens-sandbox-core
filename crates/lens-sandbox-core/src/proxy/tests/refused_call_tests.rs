@@ -569,3 +569,36 @@ async fn a_bodiless_request_to_a_host_with_a_body_refused_call_goes_on() {
     assert!(!seen.contains("Content-Length"), "{seen}");
     assert!(refusal_audits(&mut audits).is_empty());
 }
+
+#[tokio::test]
+async fn a_bodiless_request_with_a_content_encoding_goes_on() {
+    let routes = crate::routing::parse_proxy_routes(&serde_json::json!([
+        { "match": "*", "verdict": "allow", "transport": "direct" },
+        {
+            "match": HOST,
+            "verdict": "deny",
+            "transport": "direct",
+            "rules": [{ "json": { "role": "admin" } }]
+        }
+    ]))
+    .unwrap()
+    .into_iter()
+    .map(|parsed| parsed.rule)
+    .collect();
+    let policy = NetworkPolicy {
+        routes,
+        default_verdict: Verdict::Deny,
+        default_transport: Transport::Direct,
+        ..Default::default()
+    };
+    let (state, mut audits, served) = proxy_under(true, policy).await;
+    let answer = through_connect(
+        &state,
+        &format!("GET /v1/items HTTP/1.1\r\nHost: {HOST}\r\nContent-Encoding: gzip\r\n\r\n"),
+    )
+    .await;
+    assert!(answer.ends_with("ok"), "{answer}");
+    let seen = served.await.unwrap();
+    assert!(seen.starts_with("GET /v1/items HTTP/1.1\r\n"), "{seen}");
+    assert!(refusal_audits(&mut audits).is_empty());
+}

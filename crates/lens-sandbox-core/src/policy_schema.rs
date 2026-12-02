@@ -478,7 +478,8 @@ pub struct RouteRule {
     /// refused, and the body of the `403` says why after the reason:
     /// `Could not check it: the body is over the limit`
     /// (`body_too_large`), `the body is compressed` (`body_compressed`, a
-    /// `Content-Encoding` other than `identity`), `the body is not JSON`,
+    /// body under a `Content-Encoding` other than `identity`; an absent one is
+    /// empty whatever its coding), `the body is not JSON`,
     /// `GraphQL` or `a form` (`body_not_format`, a body that does not parse or a
     /// persisted query sent by its hash alone), or `the body is a stream`
     /// (`body_stream`, a request that upgrades its connection). The audit
