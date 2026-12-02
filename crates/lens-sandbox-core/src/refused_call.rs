@@ -477,9 +477,10 @@ fn json_matches(
 
 /// Read the body of the request whose head is `head` for a refused call: the
 /// bytes with `Transfer-Encoding` undone, or the reason they cannot be read,
-/// named before anything is read where the head says it. A client waiting on
-/// `Expect: 100-continue` is told to send. `Err` when the body ends early or
-/// its framing is broken.
+/// named before anything is read where the head says it. An absent body is
+/// empty whatever its `Content-Encoding`; only a present one is compressed. A
+/// client waiting on `Expect: 100-continue` is told to send. `Err` when the
+/// body ends early or its framing is broken.
 pub(crate) async fn read_body<C>(
     client: &mut C,
     head: &str,
@@ -491,20 +492,26 @@ where
     if crate::mitm::is_upgrade_request(head) {
         return Ok(Err(UnreadBody::Stream));
     }
-    if crate::http_body::content_coding(head).is_some() {
-        return Ok(Err(UnreadBody::Compressed));
-    }
     let framing = crate::http_body::determine_body_framing(head);
-    if framing == BodyFraming::None {
+    if matches!(framing, BodyFraming::None | BodyFraming::Fixed(0)) {
         return Ok(Ok(Vec::new()));
     }
-    if let BodyFraming::Fixed(length) = framing
-        && length > MAX_REFUSED_CALL_BODY_BYTES as u64
-    {
-        return Ok(Err(UnreadBody::TooLarge));
+    let compressed = crate::http_body::content_coding(head).is_some();
+    if let BodyFraming::Fixed(length) = framing {
+        if compressed {
+            return Ok(Err(UnreadBody::Compressed));
+        }
+        if length > MAX_REFUSED_CALL_BODY_BYTES as u64 {
+            return Ok(Err(UnreadBody::TooLarge));
+        }
     }
     crate::http_body::answer_continue_if_expected(client, head).await?;
+    // A chunked body says whether it is empty only once it is read.
     match crate::http_body::read_body(client, framing, MAX_REFUSED_CALL_BODY_BYTES).await {
+        Ok(body) if body.is_empty() => Ok(Ok(body)),
+        Ok(_) | Err(BodyReadError::TooLarge { .. }) if compressed => {
+            Ok(Err(UnreadBody::Compressed))
+        }
         Ok(body) => Ok(Ok(body)),
         Err(BodyReadError::TooLarge { .. }) => Ok(Err(UnreadBody::TooLarge)),
         Err(err) => Err(err.to_string()),
@@ -1401,6 +1408,28 @@ mod tests {
             Some(Some(CouldNotCheck::Body(UnreadBody::NotFormat(
                 BodyFormat::Graphql
             ))))
+        );
+    }
+
+    #[tokio::test]
+    async fn an_absent_body_is_empty_whatever_its_coding() {
+        for (head, sent) in [
+            ("GET /v1/items HTTP/1.1\r\nContent-Encoding: gzip", &b""[..]),
+            (
+                "POST / HTTP/1.1\r\nContent-Encoding: gzip\r\nContent-Length: 0",
+                b"",
+            ),
+            (
+                "POST / HTTP/1.1\r\nContent-Encoding: br\r\nTransfer-Encoding: chunked",
+                b"0\r\n\r\n",
+            ),
+        ] {
+            assert_eq!(read(head, sent).await.0, Ok(Ok(Vec::new())), "{head}");
+        }
+        let chunked = "POST / HTTP/1.1\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked";
+        assert_eq!(
+            read(chunked, b"2\r\nab\r\n0\r\n\r\n").await.0,
+            Ok(Err(UnreadBody::Compressed))
         );
     }
 }
