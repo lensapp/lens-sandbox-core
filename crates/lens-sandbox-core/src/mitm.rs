@@ -1623,7 +1623,7 @@ where
     let (mut graphql_frames, mut mcp_request): (Vec<GraphqlMatcher>, _) =
         match crate::decision::judge_rules_reading(
             ctx.http_rules,
-            &crate::decision::RequestHead::parse(&header_str, crate::routing::Scheme::Https),
+            &crate::decision::RequestHead::as_sent(&header_str),
             &mut tls_client,
             &mut buffered_body,
         )

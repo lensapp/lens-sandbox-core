@@ -4780,7 +4780,10 @@ fn parse_https_forward_target(url: &str) -> Option<String> {
 /// with a query but no path (`https://host?q=1`) gives `/?q=1`. A fragment is
 /// the client's own and is dropped, so no rule judges a path the origin never
 /// reads.
-fn split_absolute_url<'a>(url: &'a str, scheme_prefix: &str) -> Option<(&'a str, String)> {
+pub(crate) fn split_absolute_url<'a>(
+    url: &'a str,
+    scheme_prefix: &str,
+) -> Option<(&'a str, String)> {
     let rest = url.strip_prefix(scheme_prefix)?;
     let rest = rest.split('#').next().unwrap_or(rest);
     let (authority, target) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));

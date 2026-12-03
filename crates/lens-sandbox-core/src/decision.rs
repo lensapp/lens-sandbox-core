@@ -147,19 +147,28 @@ pub(crate) struct RequestHead<'a> {
 }
 
 impl<'a> RequestHead<'a> {
-    /// The plain HTTP door gets an absolute-form target and judges its origin
-    /// form. Inside TLS the target is judged as sent.
+    /// A head a proxy client sent, its absolute-form target in origin form as
+    /// the door that reads it gives it to the rules: `http://` on the plain
+    /// door, `https://` on the door that hands it to the MITM.
     pub(crate) fn parse(head: &'a str, scheme: Scheme) -> Self {
+        Self::with_target(head, |target| match scheme {
+            Scheme::Http => origin_target(target),
+            Scheme::Https => crate::proxy::split_absolute_url(target, "https://")
+                .map_or_else(|| target.to_string(), |(_, path)| path),
+        })
+    }
+
+    /// A head read inside a TLS session, its target judged as sent.
+    pub(crate) fn as_sent(head: &'a str) -> Self {
+        Self::with_target(head, str::to_string)
+    }
+
+    fn with_target(head: &'a str, target: impl FnOnce(&str) -> String) -> Self {
         let mut request_line = head.lines().next().unwrap_or_default().split_whitespace();
-        let method = request_line.next().unwrap_or("UNKNOWN");
-        let target = request_line.next().unwrap_or("/");
         Self {
             head,
-            method,
-            target: match scheme {
-                Scheme::Http => origin_target(target),
-                Scheme::Https => target.to_string(),
-            },
+            method: request_line.next().unwrap_or("UNKNOWN"),
+            target: target(request_line.next().unwrap_or("/")),
         }
     }
 }
@@ -651,6 +660,25 @@ mod tests {
     }
 
     #[test]
+    fn an_absolute_form_https_target_is_judged_by_its_path() {
+        let policy = policy(json!([route(
+            "allow",
+            json!([{ "method": "GET", "path": "/repos/**" }])
+        )]));
+
+        assert_eq!(
+            decide(
+                &policy,
+                &request(
+                    "GET https://api.example/repos/a HTTP/1.1\r\nHost: api.example",
+                    b""
+                )
+            ),
+            allowed(false)
+        );
+    }
+
+    #[test]
     fn a_body_over_the_limit_is_denied_rather_than_judged_in_part() {
         let policy = policy(json!([route(
             "allow",
@@ -692,7 +720,7 @@ mod tests {
 
         let Denied { flag, reason } = judge_rules_reading(
             &policy.routes[0].http_rules,
-            &RequestHead::parse(&head, Scheme::Https),
+            &RequestHead::as_sent(&head),
             &mut near,
             &mut None,
         )
