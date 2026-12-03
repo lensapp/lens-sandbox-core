@@ -558,6 +558,16 @@ pub fn content_coding(header_block: &str) -> Option<String> {
     })
 }
 
+/// Whether a body already read, `len` bytes of it, can be judged as one read
+/// off the socket by the same limit `max` would be.
+pub fn check_held_body(header_block: &str, len: usize, max: usize) -> Result<(), String> {
+    ensure_body_is_readable(header_block)?;
+    if len > max {
+        return Err(BodyReadError::TooLarge { limit: max }.to_string());
+    }
+    Ok(())
+}
+
 /// Read a request body a door judges before it forwards anything.
 ///
 /// A body the proxy cannot read is refused, a client waiting on
@@ -574,13 +584,11 @@ pub async fn read_for_inspection<C>(
 where
     C: AsyncRead + AsyncWrite + Unpin,
 {
-    ensure_body_is_readable(header_block)?;
     if let Some(body) = held {
-        if body.len() > max {
-            return Err(BodyReadError::TooLarge { limit: max }.to_string());
-        }
+        check_held_body(header_block, body.len(), max)?;
         return Ok(body);
     }
+    ensure_body_is_readable(header_block)?;
     answer_continue_if_expected(client, header_block).await?;
     read_body(client, framing, max)
         .await

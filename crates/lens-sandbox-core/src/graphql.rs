@@ -42,9 +42,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use apollo_parser::{Parser, cst};
-use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::http_body::BodyFraming;
 use crate::policy_schema::{
     GraphqlArgumentMatch, GraphqlMatcher, GraphqlOperationType, GraphqlOperationTypeMatcher,
 };
@@ -1014,42 +1012,6 @@ fn truncate(text: &str, limit: usize) -> String {
         Some((cut, _)) => format!("{}…", &text[..cut]),
         None => text.to_string(),
     }
-}
-
-/// Buffer the request body so a GraphQL rule can read it.
-///
-/// The one place in this module that touches a socket. It sits here rather than
-/// in a door because both doors need the same refusals, and because what makes
-/// a GraphQL body readable is this module's business.
-///
-/// Refuses anything that would leave the rule judging bytes it cannot see.
-pub async fn read_body_for_inspection<C>(
-    tls_client: &mut C,
-    header_str: &str,
-    method: &str,
-    framing: BodyFraming,
-    held: Option<Vec<u8>>,
-) -> Result<Vec<u8>, String>
-where
-    C: AsyncRead + AsyncWrite + Unpin,
-{
-    // A GraphQL GET puts its document in the query string. A body on one is a
-    // second account of the request that the origin might read instead, and
-    // this door would have judged the wrong one.
-    if method.eq_ignore_ascii_case("GET") && framing != BodyFraming::None {
-        return Err(
-            "GraphQL GET request carries a body, which the proxy does not read".to_string(),
-        );
-    }
-
-    crate::http_body::read_for_inspection(
-        tls_client,
-        header_str,
-        framing,
-        crate::http_body::MAX_INSPECT_BYTES,
-        held,
-    )
-    .await
 }
 
 #[cfg(test)]

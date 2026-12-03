@@ -1373,18 +1373,7 @@ async fn handle_http_forward(
     let request_line = header_str.lines().next().unwrap_or("UNKNOWN");
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     let method = parts.first().copied().unwrap_or("UNKNOWN");
-    // Extract the path portion from the absolute URL (e.g. http://host/path → /path).
-    // Handles URLs without an explicit path (e.g. http://host?q=1 → /?q=1).
-    let raw_url = parts.get(1).copied().unwrap_or("/");
-    let path = if let Some(rest) = raw_url.strip_prefix("http://") {
-        match (rest.find('/'), rest.find('?')) {
-            (Some(s), _) => rest[s..].to_string(),
-            (None, Some(q)) => format!("/{}", &rest[q..]),
-            (None, None) => "/".to_string(),
-        }
-    } else {
-        raw_url.to_string()
-    };
+    let path = crate::decision::origin_target(parts.get(1).copied().unwrap_or("/"));
     let raw_no_query = path.split('?').next().unwrap_or(&path);
     let normalized_path = crate::routing::normalize_path(raw_no_query);
     let refusal = ForwardRequest {
@@ -1509,12 +1498,11 @@ async fn handle_http_forward(
     // must not keep the connection for a second request that nothing would
     // judge — `OneRequestOnly` makes the origin close after one response.
     // A refused call judges every request to its host, as a route's rules do.
-    let judged_per_request = !domain_http_rules.is_empty()
-        || crate::refused_call::covers_destination(
-            &state.policy.read().unwrap().routes,
-            target_host,
-            Some(Scheme::Http),
-        );
+    let judged_per_request = crate::decision::judged_per_request(
+        &state.policy.read().unwrap(),
+        &domain_http_rules,
+        target_host,
+    );
     let reuse = if judged_per_request {
         Reuse::OneRequestOnly
     } else {
@@ -1527,10 +1515,7 @@ async fn handle_http_forward(
     // door does, rather than depend on the origin declining.
     if judged_per_request && crate::mitm::is_upgrade_request(&header_str) {
         return refusal
-            .deny(
-                &mut client,
-                "connection upgrade is not allowed on a route that carries HTTP rules or refused calls",
-            )
+            .deny(&mut client, crate::decision::PLAIN_UPGRADE_REASON)
             .await;
     }
 
@@ -1539,65 +1524,17 @@ async fn handle_http_forward(
     // Enforce HTTP rules. A body-reading rule reads the body, which is still on
     // the socket unless a refused call read it: the head was read one byte at a
     // time, up to its terminator.
-    let mut mcp_request: Option<crate::mcp::RequestInfo> = None;
-    match crate::routing::classify_http_request(&domain_http_rules, method, &normalized_path) {
-        crate::routing::HttpRuleOutcome::Allow => {}
-        crate::routing::HttpRuleOutcome::NoMatch => {
-            return refusal
-                .deny(&mut client, "no HTTP rule permits this method and path")
-                .await;
-        }
-        crate::routing::HttpRuleOutcome::Conflict => {
-            return refusal
-                .deny(&mut client, crate::routing::CONFLICT_REASON)
-                .await;
-        }
-        crate::routing::HttpRuleOutcome::Graphql(matchers) => {
-            let framing = crate::http_body::determine_body_framing(&header_str);
-            let body = match crate::graphql::read_body_for_inspection(
-                &mut client,
-                &header_str,
-                method,
-                framing,
-                buffered_body.take(),
-            )
-            .await
-            {
-                Ok(body) => body,
-                Err(detail) => {
-                    return refusal.deny(&mut client, &detail).await;
-                }
-            };
-            // `path` still carries the query string that `normalized_path` drops,
-            // and a GraphQL GET puts its document there.
-            if let Err(detail) = crate::graphql::check_request(method, &path, &body, &matchers) {
-                return refusal.deny(&mut client, &detail).await;
-            }
-            buffered_body = Some(body);
-        }
-        crate::routing::HttpRuleOutcome::Mcp(matchers) => {
-            let framing = crate::http_body::determine_body_framing(&header_str);
-            let body = match crate::mcp::read_body_for_inspection(
-                &mut client,
-                &header_str,
-                method,
-                framing,
-                buffered_body.take(),
-            )
-            .await
-            {
-                Ok(body) => body,
-                Err(detail) => {
-                    return refusal.deny(&mut client, &detail).await;
-                }
-            };
-            match crate::mcp::judge(&header_str, &body, &matchers) {
-                Ok(info) => mcp_request = Some(info),
-                Err(detail) => return refusal.deny(&mut client, &detail).await,
-            }
-            buffered_body = Some(body);
-        }
-    }
+    let mut mcp_request = match crate::decision::judge_rules_reading(
+        &domain_http_rules,
+        &crate::decision::RequestHead::parse(&header_str, Scheme::Http),
+        &mut client,
+        &mut buffered_body,
+    )
+    .await
+    {
+        Ok(admitted) => admitted.mcp,
+        Err(denied) => return refusal.deny(&mut client, &denied.reason).await,
+    };
 
     // Collect credential injections for this domain
     let injections = {
@@ -4718,7 +4655,9 @@ pub(crate) fn gate_key(target: &str) -> String {
 }
 
 /// Validate that a CONNECT target is safe to forward.
-fn validate_connect_target(target: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub(crate) fn validate_connect_target(
+    target: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Reject CRLF injection
     if target.contains('\r') || target.contains('\n') {
         return Err("CONNECT target contains CRLF".into());
