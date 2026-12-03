@@ -69,8 +69,9 @@ impl ExecSession {
 
 impl Supervisor {
     /// `dns_upstream` answers the DNS queries that the policy allows; see
-    /// [`lens_sandbox_core::dns::discover_upstream`]. The process must
-    /// install a rustls crypto provider first.
+    /// [`lens_sandbox_core::dns::discover_upstream`]. The process must call
+    /// [`lens_sandbox_core::tls::install_provider`] first: the channel keys
+    /// are ML-DSA, which only that provider holds.
     pub fn new(state: Arc<ProxyState>, dns_upstream: SocketAddr) -> Self {
         Self::with_own_address(
             state,
@@ -265,7 +266,6 @@ mod tests {
     }
 
     fn harness(state: Arc<ProxyState>, is_own_address: fn(IpAddr) -> bool) -> Harness {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let pki = ChannelPki::generate(["agent"]).unwrap();
         let (calls_tx, calls) = mpsc::unbounded_channel();
         let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();

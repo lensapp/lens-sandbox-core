@@ -64,18 +64,15 @@ async fn mtls_origin() -> (
     tokio::net::TcpListener,
     tokio_rustls::TlsAcceptor,
 ) {
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
     let ca_key = rcgen::KeyPair::generate().unwrap();
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-    let ca = ca_params.self_signed(&ca_key).unwrap();
+    let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
     let issue = |name: &str| {
         let key = rcgen::KeyPair::generate().unwrap();
         let cert = rcgen::CertificateParams::new(vec![name.to_string()])
             .unwrap()
-            .signed_by(&key, &ca, &ca_key)
+            .signed_by(&key, &ca)
             .unwrap();
         (
             vec![cert.der().clone()],

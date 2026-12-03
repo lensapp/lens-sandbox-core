@@ -5002,7 +5002,7 @@ pub async fn connect_sandbox_upstream(
     if !upstream.tls {
         return Ok(Box::new(tcp));
     }
-    let connector = get_or_build_sandbox_tls_connector(state);
+    let connector = get_or_build_sandbox_tls_connector(state)?;
     let server_name = rustls::pki_types::ServerName::try_from(upstream.host.clone())?;
     let tls_stream =
         match tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp)).await {
@@ -5021,9 +5021,11 @@ pub async fn connect_sandbox_upstream(
 /// store layers webpki publicly-trusted roots — so ALB/ACM-fronted deployments
 /// work with no extra policy plumbing — over `extra_ca_certs`, which carries the
 /// in-cluster self-signed CA from the policy frame.
-fn get_or_build_sandbox_tls_connector(state: &ProxyState) -> tokio_rustls::TlsConnector {
+fn get_or_build_sandbox_tls_connector(
+    state: &ProxyState,
+) -> Result<tokio_rustls::TlsConnector, rustls::Error> {
     if let Some(connector) = state.sandbox_tls_connector.read().unwrap().as_ref() {
-        return connector.clone();
+        return Ok(connector.clone());
     }
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -5032,12 +5034,10 @@ fn get_or_build_sandbox_tls_connector(state: &ProxyState) -> tokio_rustls::TlsCo
             tracing::warn!(error = %e, "skipping extra CA cert for Lens Sandbox upstream trust");
         }
     }
-    let client_config = rustls::ClientConfig::builder()
-        .with_root_certificates(root_store)
-        .with_no_client_auth();
+    let client_config = crate::tls::client_config(root_store)?.with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
     *state.sandbox_tls_connector.write().unwrap() = Some(connector.clone());
-    connector
+    Ok(connector)
 }
 
 /// Decode percent-encoded strings (e.g. `%2F` → `/`).
@@ -5513,10 +5513,6 @@ pub(crate) mod tests {
     /// its deadline instead of asserting — i.e. it fails when the guard is lost.
     #[tokio::test]
     async fn upstream_tls_handshake_times_out() {
-        // Building the TLS connector needs a process-wide rustls CryptoProvider;
-        // install it (no-op if another test already installed the default).
-        let _ = rustls::crypto::ring::default_provider().install_default();
-
         // Accept the connection but never speak TLS, stalling the client's
         // handshake until the upstream timeout fires.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -7687,9 +7683,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_session_opened_on_demand_relays_the_upstream_policy_refusal() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
         let (state, _rx) = test_state();
         install_refusing_upstream(&state, UPSTREAM_POLICY_REFUSAL).await;
         answer_token_requests_for(&state, "api.example.test");
@@ -7736,9 +7729,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn connect_relays_the_upstream_policy_refusal_inside_the_tunnel() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
         let (state, _rx) = test_state();
         install_refusing_upstream(&state, UPSTREAM_POLICY_REFUSAL).await;
         let (client, server) = socket_pair().await;
@@ -8313,9 +8303,6 @@ pub(crate) mod tests {
         use rustls::pki_types::pem::PemObject;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
         let (state, _rx) = test_state();
         apply_network_policy(
             &state,
@@ -8624,10 +8611,6 @@ pub(crate) mod tests {
             tcp_egress_verdict(&state, "203.0.113.9", 443, None).is_none(),
             "the address alone must not match, or the test proves nothing"
         );
-
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -9616,9 +9599,6 @@ pub(crate) mod tests {
         host: &str,
     ) -> tokio_rustls::client::TlsStream<TcpStream> {
         use rustls::pki_types::pem::PemObject;
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
         let mut roots = rustls::RootCertStore::empty();
         let pem = state.ephemeral_ca.get().unwrap().ca_cert_pem();
         for cert in rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
@@ -9638,9 +9618,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_refused_connect_is_answered_inside_the_tunnel() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
         // Default deny and no upstream configured: the tunnel must be answered
         // without dialling anything.
         let (state, _rx) = test_state();
@@ -9668,9 +9645,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_connect_from_a_caller_the_rule_excludes_is_answered_inside_the_tunnel() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
         let (state, _rx) = test_state();
         state.policy.write().unwrap().routes = vec![crate::routing::RouteRule {
             matcher: crate::routing::RouteMatcher::Domain("api.example.test".to_string()),
@@ -9731,9 +9705,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_refused_tunnel_that_does_not_speak_tls_is_closed() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
         let (state, _rx) = test_state();
         state.policy.write().unwrap().default_verdict = Verdict::Deny;
         let (mut client, server) = socket_pair().await;
@@ -9813,9 +9784,6 @@ pub(crate) mod tests {
         TcpStream,
         tokio::task::JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>,
     ) {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
         get_or_init_ca(state).unwrap();
         let (client, server) = socket_pair().await;
         let actor = crate::peer_process::ActorContext::resolve(client.local_addr().unwrap());
@@ -9960,9 +9928,6 @@ pub(crate) mod tests {
         target: &'static str,
         head: &str,
     ) -> (String, Result<(), Box<dyn std::error::Error + Send + Sync>>) {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
         let (client, server) = socket_pair().await;
         let state_for_handler = state.clone();
         let handler = tokio::spawn(async move {
@@ -9982,9 +9947,6 @@ pub(crate) mod tests {
         TcpStream,
         tokio::task::JoinHandle<Result<(), Box<dyn std::error::Error + Send + Sync>>>,
     ) {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
         let (state, rx) = test_state();
         state.policy.write().unwrap().default_verdict = Verdict::Deny;
         let (client, server) = socket_pair().await;
@@ -10558,9 +10520,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn handle_connect_ask_path_denies_on_user_decision() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
         // Verdict::Ask should suspend the request, emit `request_pending`
         // keyed on the bare hostname (no port — see `gate_key`), await a
         // decision, and on Deny:
@@ -11277,9 +11236,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_caller_with_no_known_process_is_judged_at_the_proxy_door() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
         let (state, mut rx) = test_state();
         apply_network_policy(
             &state,
@@ -11476,9 +11432,6 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn a_rule_s_refusal_answers_inside_a_refused_tunnel() {
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
         let (state, mut rx) = test_state();
         install_connector_elsewhere(&state);
         let (client, server) = socket_pair().await;
@@ -11643,14 +11596,14 @@ pub(crate) mod tests {
         body: &'static str,
     ) -> (
         SandboxUpstream,
-        rustls::pki_types::CertificateDer<'static>,
+        Vec<rustls::pki_types::CertificateDer<'static>>,
         tokio::task::JoinHandle<(String, String)>,
     ) {
         use rustls::pki_types::pem::PemObject;
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let origin_ca = crate::ca::EphemeralCa::new().unwrap();
-        let origin_ca_cert =
-            rustls::pki_types::CertificateDer::from_pem_slice(origin_ca.ca_cert_pem().as_bytes())
+        let origin_ca_certs =
+            rustls::pki_types::CertificateDer::pem_slice_iter(origin_ca.ca_cert_pem().as_bytes())
+                .collect::<Result<Vec<_>, _>>()
                 .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(
             crate::mitm::build_ephemeral_server_config(&origin_ca, hostname).unwrap(),
@@ -11688,19 +11641,19 @@ pub(crate) mod tests {
             tls: false,
             plain_http: UpstreamPlainHttp::Tunnel,
         };
-        (upstream, origin_ca_cert, origin)
+        (upstream, origin_ca_certs, origin)
     }
 
     #[tokio::test]
     async fn an_approved_absolute_https_request_reaches_the_origin_over_tls() {
         let (state, mut rx) = test_state();
         install_v1_route(&state, Verdict::Ask, Transport::Upstream);
-        let (upstream, origin_ca_cert, origin) =
+        let (upstream, origin_ca_certs, origin) =
             tls_origin_behind_a_tunnel("api.example.test", "served-over-tls").await;
         *state.upstream.lock().await = Some(upstream);
         // The origin's CA is trusted by this proxy alone, and its certificate is
         // still checked against the host the request named.
-        *state.extra_ca_certs.write().unwrap() = vec![origin_ca_cert];
+        *state.extra_ca_certs.write().unwrap() = origin_ca_certs;
 
         let (mut client, server) = socket_pair().await;
         let _handler = https_forward(

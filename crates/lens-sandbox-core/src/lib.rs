@@ -88,6 +88,8 @@ pub mod signing;
 pub mod sock_mark;
 #[cfg(feature = "proxy")]
 pub mod temp_files;
+#[cfg(any(feature = "proxy", feature = "channel"))]
+pub mod tls;
 #[cfg(feature = "proxy")]
 pub mod token_answer;
 #[cfg(feature = "proxy")]

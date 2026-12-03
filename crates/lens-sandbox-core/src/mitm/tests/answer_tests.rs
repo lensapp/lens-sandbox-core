@@ -75,10 +75,6 @@ async fn run_under(
 ) -> Run {
     use tokio::net::TcpListener;
 
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
-
     let ca = EphemeralCa::new().unwrap();
     let (state, mut audit_rx) = crate::proxy::tests::test_state();
     state

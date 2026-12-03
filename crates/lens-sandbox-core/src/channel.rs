@@ -538,15 +538,13 @@ mod tests {
     }
 
     fn test_pki() -> TestPki {
-        // With the `proxy` feature, rustls has two providers and picks none.
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
         let leaf = |params: rcgen::CertificateParams| {
             let key = rcgen::KeyPair::generate().unwrap();
-            let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+            let cert = params.signed_by(&key, &ca).unwrap();
             ChannelTls {
                 ca: ca.pem().into_bytes(),
                 cert: cert.pem().into_bytes(),
