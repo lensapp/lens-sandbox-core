@@ -4,12 +4,15 @@ use std::collections::HashMap;
 
 use lens_sandbox_core::channel::{self, ChannelTls, SUPERVISOR_NAME};
 use rcgen::{
-    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose, PKCS_ML_DSA_65,
 };
 
 /// The supervisor leaf can only dial, and each runtime leaf can only serve
 /// the name of its own container, so neither can act as the other. The CA
-/// key is not kept, so nobody can add a leaf to the generation later.
+/// key is not kept, so nobody can add a leaf to the generation later. All
+/// keys are ML-DSA-65, so a quantum computer cannot forge them; both ends must
+/// use the aws-lc-rs provider (see `lens_sandbox_core::tls`).
 pub struct ChannelPki {
     pub supervisor: ChannelTls,
     pub runtimes: HashMap<String, ChannelTls>,
@@ -19,16 +22,15 @@ impl ChannelPki {
     pub fn generate<'a>(
         containers: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, rcgen::Error> {
-        let ca_key = KeyPair::generate()?;
         let mut ca_params = CertificateParams::new(Vec::<String>::new())?;
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        let ca = ca_params.self_signed(&ca_key)?;
+        let ca = CertifiedIssuer::self_signed(ca_params, KeyPair::generate_for(&PKCS_ML_DSA_65)?)?;
         let leaf = |name: String, usage: ExtendedKeyUsagePurpose| {
-            let key = KeyPair::generate()?;
+            let key = KeyPair::generate_for(&PKCS_ML_DSA_65)?;
             let mut params = CertificateParams::new(vec![name])?;
             params.extended_key_usages = vec![usage];
-            let cert = params.signed_by(&key, &ca, &ca_key)?;
+            let cert = params.signed_by(&key, &ca)?;
             Ok::<_, rcgen::Error>(ChannelTls {
                 ca: ca.pem().into_bytes(),
                 cert: cert.pem().into_bytes(),
@@ -122,7 +124,6 @@ mod tests {
     }
 
     fn pki() -> ChannelPki {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         ChannelPki::generate(["agent", "dockerd"]).unwrap()
     }
 

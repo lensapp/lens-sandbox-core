@@ -5,7 +5,6 @@ use rustls::ServerConfig;
 use rustls::pki_types::ServerName;
 #[cfg(test)]
 use rustls::pki_types::pem::PemObject;
-use rustls::server::ClientHello;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -600,12 +599,10 @@ pub fn build_ephemeral_server_config(
     ca: &EphemeralCa,
     target_host: &str,
 ) -> Result<Arc<ServerConfig>, Box<dyn std::error::Error + Send + Sync>> {
-    let certified_key = ca
-        .certified_key_for_domain(target_host)
+    let keys = ca
+        .certified_keys_for_domain(target_host)
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
-    let mut server_config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(SingleCertResolver(certified_key)));
+    let mut server_config = crate::tls::server_config()?.with_cert_resolver(Arc::new(keys));
     server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(server_config))
 }
@@ -2377,15 +2374,13 @@ where
         let _ = root_store.add(cert.clone());
     }
 
+    let builder = crate::tls::client_config(root_store)?;
     let client_config = if let Some(cc) = client_cert {
-        rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
+        builder
             .with_client_auth_cert(cc.cert_chain.clone(), cc.private_key.clone_key())
             .map_err(|e| format!("failed to configure client auth: {e}"))?
     } else {
-        rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth()
+        builder.with_no_client_auth()
     };
 
     let connector = TlsConnector::from(Arc::new(client_config));
@@ -2713,16 +2708,6 @@ pub(crate) fn rewrite_uri_placeholders(head: &str, placeholders: &[(String, Stri
         }
     }
     format!("{rewritten}{rest}")
-}
-
-/// A rustls cert resolver that always returns the same certified key.
-#[derive(Debug)]
-pub(crate) struct SingleCertResolver(pub(crate) Arc<rustls::sign::CertifiedKey>);
-
-impl rustls::server::ResolvesServerCert for SingleCertResolver {
-    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        Some(self.0.clone())
-    }
 }
 
 /// Connect a fresh TLS session to `target_host` over the given TCP stream.
@@ -3295,10 +3280,10 @@ mod tests {
 
     /// Build a TLS server config using a cert from the ephemeral CA for the given hostname.
     fn test_tls_server_config(ca: &EphemeralCa, hostname: &str) -> Arc<rustls::ServerConfig> {
-        let certified_key = ca.certified_key_for_domain(hostname).unwrap();
-        let mut config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SingleCertResolver(certified_key)));
+        let keys = ca.certified_keys_for_domain(hostname).unwrap();
+        let mut config = crate::tls::server_config()
+            .unwrap()
+            .with_cert_resolver(Arc::new(keys));
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Arc::new(config)
     }
@@ -3411,10 +3396,6 @@ mod tests {
         is_tunnel: bool,
     ) -> (String, String, Vec<serde_json::Value>) {
         use tokio::net::TcpListener;
-
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
 
         let HarnessPolicy {
             injections,
@@ -3803,10 +3784,6 @@ mod tests {
     ) {
         use tokio::net::TcpListener;
 
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
-
         let ca = EphemeralCa::new().unwrap();
         let hostname = "test.example.com";
         let (state, mut audit_rx) = crate::proxy::tests::test_state();
@@ -3876,10 +3853,6 @@ mod tests {
         answers_removed_after_the_door: bool,
     ) -> (Result<(String, Option<Vec<u8>>), String>, String, bool) {
         use tokio::net::TcpListener;
-
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
 
         let ca = EphemeralCa::new().unwrap();
         let hostname = "test.example.com";
@@ -4082,10 +4055,6 @@ mod tests {
         request: &'static [u8],
     ) -> (bool, String, Vec<serde_json::Value>) {
         use tokio::net::TcpListener;
-
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
 
         let ca = EphemeralCa::new().unwrap();
         let hostname = "test.example.com";
@@ -6583,10 +6552,6 @@ mod tests {
     ) -> (String, String, Vec<serde_json::Value>) {
         use tokio::net::TcpListener;
 
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
-
         let ca = EphemeralCa::new().unwrap();
         let hostname = "test.example.com";
 
@@ -7111,10 +7076,6 @@ mod tests {
         // Host arms a URI placeholder via state mutation; we can't reuse
         // the HostResponse::ArmAndAllow branch (which writes header
         // injections), so do it inline.
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
-
         let ca = EphemeralCa::new().unwrap();
         let hostname = "test.example.com";
 
@@ -7254,10 +7215,6 @@ mod tests {
         // One request that carries placeholders for two distinct
         // credentials must trigger a dialog per credential, not a single
         // dialog that arbitrarily 403s the other as `policy-frame-missing`.
-        rustls::crypto::ring::default_provider()
-            .install_default()
-            .ok();
-
         let ca = EphemeralCa::new().unwrap();
         let hostname = "test.example.com";
         let github_ph = "ghp_LNSPLACEHOLDER0000000000000000000000";
@@ -7445,7 +7402,6 @@ mod tests {
         // destination can only be tested against one here, at the dial. Dialling
         // bare would let the same deny hold on the transparent door — which sees
         // an address — and not on this one, and the workload picks the door.
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let ca = EphemeralCa::new().unwrap();
         let (state, _rx) = crate::proxy::tests::test_state();
         state.policy.write().unwrap().tcp_egress = crate::routing::parse_tcp_egress(

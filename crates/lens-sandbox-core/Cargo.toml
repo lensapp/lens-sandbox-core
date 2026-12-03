@@ -38,7 +38,7 @@ proxy = [
     "nix/socket",
 ]
 # The gRPC channel between a runtime inside the workload and its supervisor.
-channel = ["dep:tonic", "dep:bytes", "dep:tonic-build"]
+channel = ["dep:tonic", "dep:bytes", "dep:tonic-build", "dep:rustls"]
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -56,9 +56,9 @@ rand = { version = "0.9", optional = true }
 ipnet = { version = "2", optional = true }
 schemars = { version = "1", optional = true }
 async-trait = { version = "0.1", optional = true }
-rcgen = { version = "0.13", features = ["crypto"], optional = true }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"], optional = true }
 tokio-rustls = { version = "0.26", optional = true }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"], optional = true }
 webpki-roots = { version = "1", optional = true }
 aws-sigv4 = { version = "1", default-features = false, features = ["http1", "sign-http"], optional = true }
 aws-credential-types = { version = "1", optional = true }
@@ -68,7 +68,7 @@ hickory-proto = { version = "0.26", optional = true }
 hickory-resolver = { version = "0.26", optional = true }
 apollo-parser = { version = "0.8.6", optional = true }
 switchyard-translation = { version = "0.2", optional = true }
-tonic = { version = "0.14", default-features = false, features = ["codegen", "router", "transport", "tls-ring"], optional = true }
+tonic = { version = "0.14", default-features = false, features = ["codegen", "router", "transport", "tls-aws-lc"], optional = true }
 bytes = { version = "1", optional = true }
 time = { version = "0.3", default-features = false, features = ["std", "formatting", "parsing"], optional = true }
 
@@ -109,9 +109,9 @@ tonic-build = { version = "0.14", default-features = false, optional = true }
 
 [dev-dependencies]
 tempfile = "3"
-rcgen = { version = "0.13", features = ["crypto"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio-stream = "0.1"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 tokio = { version = "1", features = ["test-util"] }
 time = { version = "0.3", features = ["parsing"] }

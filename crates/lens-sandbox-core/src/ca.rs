@@ -2,8 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rcgen::{
+    BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256,
+    PKCS_ML_DSA_65, SignatureAlgorithm,
+};
+use rustls::SignatureScheme;
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
 const CA_BUNDLE_PATH: &str = "/etc/ssl/certs/ca-certificates.crt";
 
@@ -59,7 +63,16 @@ impl TrustStore {
         }
     }
 
-    pub(crate) fn install(&self, pem: &str) {
+    /// One drop-in for each certificate: `openssl rehash` skips a file that
+    /// holds more than one.
+    pub(crate) fn install(&self, bundle: &str) {
+        const END: &str = "-----END CERTIFICATE-----";
+        for pem in bundle.split_inclusive(END).filter(|pem| pem.contains(END)) {
+            self.install_one(pem.trim());
+        }
+    }
+
+    fn install_one(&self, pem: &str) {
         use std::hash::{Hash, Hasher};
         let Some(paths) = &self.paths else {
             return;
@@ -116,7 +129,10 @@ fn write_ca_cert(pem: &str, ca_bundle_path: &Path) -> std::io::Result<()> {
 
 fn write_ca_dropin(pem: &str, hash: u64, dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    std::fs::write(dir.join(format!("{CA_DROPIN_PREFIX}{hash:016x}.crt")), pem)
+    std::fs::write(
+        dir.join(format!("{CA_DROPIN_PREFIX}{hash:016x}.crt")),
+        format!("{pem}\n"),
+    )
 }
 
 /// A drop-in outlives the process when the rootfs does, and a rebuild of the
@@ -139,7 +155,7 @@ fn remove_stale_ca_dropins(ca_source_dir: &Path) {
 /// Upper bound on cached per-host MITM certs. A guest under a permissive or
 /// wildcard policy can iterate distinct SNIs; without a bound each forces a
 /// fresh keygen+sign and a permanent entry, growing RSS without limit. The
-/// cap keeps memory flat (a few hundred P-256 certs is small) while still
+/// cap keeps memory flat (a few hundred P-256 and ML-DSA-65 pairs is a few MB) while still
 /// covering the working set of any realistic workload.
 const CERT_CACHE_CAPACITY: usize = 256;
 
@@ -160,7 +176,7 @@ struct DomainCertCache {
 }
 
 struct CacheEntry {
-    cert: Arc<rustls::sign::CertifiedKey>,
+    keys: DomainKeys,
     last_used: u64,
 }
 
@@ -178,21 +194,21 @@ impl DomainCertCache {
         self.clock
     }
 
-    fn get(&mut self, hostname: &str) -> Option<Arc<rustls::sign::CertifiedKey>> {
+    fn get(&mut self, hostname: &str) -> Option<DomainKeys> {
         let tick = self.tick();
         let entry = self.entries.get_mut(hostname)?;
         entry.last_used = tick;
-        Some(entry.cert.clone())
+        Some(entry.keys.clone())
     }
 
-    fn insert(&mut self, hostname: String, cert: Arc<rustls::sign::CertifiedKey>) {
+    fn insert(&mut self, hostname: String, keys: DomainKeys) {
         let last_used = self.tick();
         let is_new = self
             .entries
-            .insert(hostname, CacheEntry { cert, last_used })
+            .insert(hostname, CacheEntry { keys, last_used })
             .is_none();
         // Only a genuinely new key can grow the map past capacity; overwriting
-        // an existing host just refreshes its cert and recency.
+        // an existing host just refreshes its certs and recency.
         if is_new && self.entries.len() > self.capacity {
             self.evict_lru();
         }
@@ -225,23 +241,18 @@ fn normalize_host(hostname: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Ephemeral CA — generates a CA key pair on construction, signs domain certs on demand.
-/// The CA private key lives only in process memory and dies with the container.
-pub struct EphemeralCa {
-    ca_cert: rcgen::Certificate,
-    ca_cert_der: CertificateDer<'static>,
-    ca_key: KeyPair,
-    /// PEM representation for installing into the system trust store.
-    ca_cert_pem: String,
-    /// Capacity-bounded LRU of signed domain certs (domain -> cert_chain+key).
-    domain_cache: Mutex<DomainCertCache>,
+/// One chain of the ephemeral CA: a CA and the leaves it signs, all of one
+/// signature algorithm.
+struct Authority {
+    issuer: CertifiedIssuer<'static, KeyPair>,
+    algorithm: &'static SignatureAlgorithm,
 }
 
-impl EphemeralCa {
-    /// Generate a new ephemeral CA. Call once on sandbox startup.
-    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-
+impl Authority {
+    fn new(
+        algorithm: &'static SignatureAlgorithm,
+        common_name: &str,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut params = CertificateParams::new(Vec::<String>::new())?;
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         // Strict OpenSSL verification (X509_V_FLAG_X509_STRICT) requires a CA to
@@ -252,51 +263,20 @@ impl EphemeralCa {
         ];
         params
             .distinguished_name
-            .push(rcgen::DnType::CommonName, "Lens Sandbox CA");
-
-        let ca_cert = params.self_signed(&key_pair)?;
-        let ca_cert_pem = ca_cert.pem();
-        let ca_cert_der = CertificateDer::from(ca_cert.der().to_vec());
-
-        Ok(Self {
-            ca_cert,
-            ca_cert_der,
-            ca_key: key_pair,
-            ca_cert_pem,
-            domain_cache: Mutex::new(DomainCertCache::new(CERT_CACHE_CAPACITY)),
-        })
+            .push(rcgen::DnType::CommonName, common_name);
+        let issuer = CertifiedIssuer::self_signed(params, KeyPair::generate_for(algorithm)?)?;
+        Ok(Self { issuer, algorithm })
     }
 
-    /// Get the CA certificate as PEM for installing into the system trust store.
-    pub fn ca_cert_pem(&self) -> &str {
-        &self.ca_cert_pem
-    }
-
-    /// Get or generate a TLS certificate for a domain, signed by this CA.
-    /// Results are cached in a bounded LRU (see [`CERT_CACHE_CAPACITY`]); an
-    /// entry may be evicted under cache pressure and regenerated on a later
-    /// request, so callers must not assume a stable `Arc` across calls.
-    pub fn certified_key_for_domain(
+    fn certify(
         &self,
         hostname: &str,
     ) -> Result<Arc<rustls::sign::CertifiedKey>, Box<dyn std::error::Error>> {
-        let hostname = normalize_host(hostname);
-
-        // Check cache first
-        {
-            let mut cache = self.domain_cache.lock().unwrap();
-            if let Some(key) = cache.get(&hostname) {
-                return Ok(key);
-            }
-        }
-
-        // Generate domain key pair
-        let domain_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)?;
-
-        let mut params = CertificateParams::new(vec![hostname.clone()])?;
+        let domain_key = KeyPair::generate_for(self.algorithm)?;
+        let mut params = CertificateParams::new(vec![hostname.to_string()])?;
         params
             .distinguished_name
-            .push(rcgen::DnType::CommonName, hostname.clone());
+            .push(rcgen::DnType::CommonName, hostname);
         // Strict OpenSSL verification (X509_V_FLAG_X509_STRICT, enabled by some
         // Python TLS stacks) rejects a non-self-signed leaf without an AKI; emit
         // one referencing the CA's subject key identifier, plus the keyUsage and
@@ -304,27 +284,100 @@ impl EphemeralCa {
         params.use_authority_key_identifier_extension = true;
         params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let cert = params.signed_by(&domain_key, &self.issuer)?;
 
-        let cert = params.signed_by(&domain_key, &self.ca_cert, &self.ca_key)?;
-
-        let cert_der = CertificateDer::from(cert.der().to_vec());
         let key_der = PrivatePkcs8KeyDer::from(domain_key.serialize_der());
-
-        let signing_key =
-            rustls::crypto::ring::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(key_der))?;
-
-        let certified_key = Arc::new(rustls::sign::CertifiedKey::new(
-            vec![cert_der, self.ca_cert_der.clone()],
+        let signing_key = crate::tls::provider()
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(key_der))?;
+        Ok(Arc::new(rustls::sign::CertifiedKey::new(
+            vec![cert.der().clone(), self.issuer.der().clone()],
             signing_key,
-        ));
+        )))
+    }
+}
 
-        // Cache it
-        {
-            let mut cache = self.domain_cache.lock().unwrap();
-            cache.insert(hostname, certified_key.clone());
+/// The two chains for one host. A client that offers ML-DSA in its
+/// ClientHello gets the ML-DSA chain; every other client gets ECDSA, so a
+/// workload whose TLS stack has no ML-DSA works as before.
+#[derive(Debug, Clone)]
+pub struct DomainKeys {
+    classical: Arc<rustls::sign::CertifiedKey>,
+    post_quantum: Arc<rustls::sign::CertifiedKey>,
+}
+
+impl DomainKeys {
+    fn for_client(&self, offered: &[SignatureScheme]) -> Arc<rustls::sign::CertifiedKey> {
+        if offered.contains(&SignatureScheme::ML_DSA_65) {
+            self.post_quantum.clone()
+        } else {
+            self.classical.clone()
         }
+    }
+}
 
-        Ok(certified_key)
+impl rustls::server::ResolvesServerCert for DomainKeys {
+    fn resolve(
+        &self,
+        client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.for_client(client_hello.signature_schemes()))
+    }
+}
+
+/// Ephemeral CA — generates its CA key pairs on construction, signs domain
+/// certs on demand. It is two CAs: ECDSA P-256 for every TLS stack, and
+/// ML-DSA-65 for the stacks that verify it. The CA private keys live only in
+/// process memory and die with the container.
+pub struct EphemeralCa {
+    classical: Authority,
+    post_quantum: Authority,
+    /// Both CA certificates, ECDSA first: the bundle a workload trusts.
+    ca_cert_pem: String,
+    /// Capacity-bounded LRU of signed domain certs (domain -> both chains).
+    domain_cache: Mutex<DomainCertCache>,
+}
+
+impl EphemeralCa {
+    /// Generate a new ephemeral CA. Call once on sandbox startup.
+    pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let classical = Authority::new(&PKCS_ECDSA_P256_SHA256, "Lens Sandbox CA")?;
+        let post_quantum = Authority::new(&PKCS_ML_DSA_65, "Lens Sandbox ML-DSA CA")?;
+        let ca_cert_pem = format!("{}{}", classical.issuer.pem(), post_quantum.issuer.pem());
+        Ok(Self {
+            classical,
+            post_quantum,
+            ca_cert_pem,
+            domain_cache: Mutex::new(DomainCertCache::new(CERT_CACHE_CAPACITY)),
+        })
+    }
+
+    /// Both CA certificates as one PEM bundle, for the workload to trust.
+    pub fn ca_cert_pem(&self) -> &str {
+        &self.ca_cert_pem
+    }
+
+    /// Get or generate the TLS certificates for a domain, signed by this CA.
+    /// Results are cached in a bounded LRU (see [`CERT_CACHE_CAPACITY`]); an
+    /// entry may be evicted under cache pressure and regenerated on a later
+    /// request, so callers must not assume a stable `Arc` across calls.
+    pub fn certified_keys_for_domain(
+        &self,
+        hostname: &str,
+    ) -> Result<DomainKeys, Box<dyn std::error::Error>> {
+        let hostname = normalize_host(hostname);
+        if let Some(keys) = self.domain_cache.lock().unwrap().get(&hostname) {
+            return Ok(keys);
+        }
+        let keys = DomainKeys {
+            classical: self.classical.certify(&hostname)?,
+            post_quantum: self.post_quantum.certify(&hostname)?,
+        };
+        self.domain_cache
+            .lock()
+            .unwrap()
+            .insert(hostname, keys.clone());
+        Ok(keys)
     }
 
     #[cfg(test)]
@@ -362,14 +415,16 @@ mod tests {
         let mut keys = Vec::new();
         for i in 0..CERT_CACHE_CAPACITY {
             keys.push(
-                ca.certified_key_for_domain(&format!("h{i}.example"))
-                    .unwrap(),
+                ca.certified_keys_for_domain(&format!("h{i}.example"))
+                    .unwrap()
+                    .classical,
             );
         }
         for (i, first) in keys.iter().enumerate() {
             let again = ca
-                .certified_key_for_domain(&format!("h{i}.example"))
-                .unwrap();
+                .certified_keys_for_domain(&format!("h{i}.example"))
+                .unwrap()
+                .classical;
             assert!(
                 Arc::ptr_eq(first, &again),
                 "domain h{i} should still be cached (same Arc)"
@@ -384,9 +439,12 @@ mod tests {
         // first domain). Re-requesting it is a miss → a freshly generated
         // Arc, not the original.
         let ca = EphemeralCa::new().unwrap();
-        let oldest = ca.certified_key_for_domain("oldest.example").unwrap();
+        let oldest = ca
+            .certified_keys_for_domain("oldest.example")
+            .unwrap()
+            .classical;
         for i in 0..CERT_CACHE_CAPACITY {
-            ca.certified_key_for_domain(&format!("h{i}.example"))
+            ca.certified_keys_for_domain(&format!("h{i}.example"))
                 .unwrap();
         }
         assert_eq!(
@@ -394,7 +452,10 @@ mod tests {
             CERT_CACHE_CAPACITY,
             "cache must not grow past its capacity"
         );
-        let regenerated = ca.certified_key_for_domain("oldest.example").unwrap();
+        let regenerated = ca
+            .certified_keys_for_domain("oldest.example")
+            .unwrap()
+            .classical;
         assert!(
             !Arc::ptr_eq(&oldest, &regenerated),
             "evicted domain must be regenerated as a new cert, not the original Arc"
@@ -406,9 +467,15 @@ mod tests {
         // Repeated requests for one domain are hits: the cache stays at one
         // entry and hands back the same Arc every time.
         let ca = EphemeralCa::new().unwrap();
-        let first = ca.certified_key_for_domain("repeat.example").unwrap();
+        let first = ca
+            .certified_keys_for_domain("repeat.example")
+            .unwrap()
+            .classical;
         for _ in 0..50 {
-            let again = ca.certified_key_for_domain("repeat.example").unwrap();
+            let again = ca
+                .certified_keys_for_domain("repeat.example")
+                .unwrap()
+                .classical;
             assert!(Arc::ptr_eq(&first, &again));
         }
         assert_eq!(ca.cache_len(), 1);
@@ -419,17 +486,26 @@ mod tests {
         // LRU, not FIFO: touching the oldest entry before overflow makes a
         // different entry the eviction victim.
         let ca = EphemeralCa::new().unwrap();
-        let kept = ca.certified_key_for_domain("kept.example").unwrap();
+        let kept = ca
+            .certified_keys_for_domain("kept.example")
+            .unwrap()
+            .classical;
         for i in 0..(CERT_CACHE_CAPACITY - 1) {
-            ca.certified_key_for_domain(&format!("h{i}.example"))
+            ca.certified_keys_for_domain(&format!("h{i}.example"))
                 .unwrap();
         }
         // Touch "kept" so it's the most-recently-used, then overflow by one.
-        let kept_touch = ca.certified_key_for_domain("kept.example").unwrap();
+        let kept_touch = ca
+            .certified_keys_for_domain("kept.example")
+            .unwrap()
+            .classical;
         assert!(Arc::ptr_eq(&kept, &kept_touch));
-        ca.certified_key_for_domain("overflow.example").unwrap();
+        ca.certified_keys_for_domain("overflow.example").unwrap();
 
-        let kept_after = ca.certified_key_for_domain("kept.example").unwrap();
+        let kept_after = ca
+            .certified_keys_for_domain("kept.example")
+            .unwrap()
+            .classical;
         assert!(
             Arc::ptr_eq(&kept, &kept_after),
             "the recently-used entry must survive; h0 should have been evicted instead"
@@ -443,9 +519,12 @@ mod tests {
         // otherwise a guest could thrash the bounded cache with permutations
         // of a single allowed host and evict the legitimate working set.
         let ca = EphemeralCa::new().unwrap();
-        let base = ca.certified_key_for_domain("api.example").unwrap();
+        let base = ca
+            .certified_keys_for_domain("api.example")
+            .unwrap()
+            .classical;
         for variant in ["API.EXAMPLE", "Api.Example.", "api.example."] {
-            let again = ca.certified_key_for_domain(variant).unwrap();
+            let again = ca.certified_keys_for_domain(variant).unwrap().classical;
             assert!(
                 Arc::ptr_eq(&base, &again),
                 "{variant} must hit the same cache entry as api.example"
@@ -454,64 +533,233 @@ mod tests {
         assert_eq!(ca.cache_len(), 1);
     }
 
+    fn both_chains(hostname: &str) -> [Arc<rustls::sign::CertifiedKey>; 2] {
+        let keys = EphemeralCa::new()
+            .unwrap()
+            .certified_keys_for_domain(hostname)
+            .unwrap();
+        [keys.classical, keys.post_quantum]
+    }
+
+    fn holds(der: &[u8], oid: &[u8]) -> bool {
+        der.windows(oid.len()).any(|w| w == oid)
+    }
+
+    // ecdsa-with-SHA256 (1.2.840.10045.4.3.2) and id-ml-dsa-65
+    // (2.16.840.1.101.3.4.3.18), DER-encoded.
+    const ECDSA_SHA256_OID: [u8; 10] = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04, 0x03, 0x02];
+    const ML_DSA_65_OID: [u8; 11] = [
+        0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12,
+    ];
+
+    #[test]
+    fn each_chain_is_signed_with_its_own_algorithm() {
+        let [classical, post_quantum] = both_chains("api.example");
+        for cert in &classical.cert {
+            assert!(holds(cert, &ECDSA_SHA256_OID) && !holds(cert, &ML_DSA_65_OID));
+        }
+        for cert in &post_quantum.cert {
+            assert!(holds(cert, &ML_DSA_65_OID) && !holds(cert, &ECDSA_SHA256_OID));
+        }
+    }
+
+    #[test]
+    fn only_a_client_that_offers_ml_dsa_gets_the_ml_dsa_chain() {
+        let ca = EphemeralCa::new().unwrap();
+        let keys = ca.certified_keys_for_domain("api.example").unwrap();
+        let ecdsa = [
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::RSA_PSS_SHA256,
+        ];
+        assert!(Arc::ptr_eq(&keys.for_client(&ecdsa), &keys.classical));
+        assert!(Arc::ptr_eq(&keys.for_client(&[]), &keys.classical));
+        let with_ml_dsa = [
+            SignatureScheme::ECDSA_NISTP256_SHA256,
+            SignatureScheme::ML_DSA_65,
+        ];
+        assert!(Arc::ptr_eq(
+            &keys.for_client(&with_ml_dsa),
+            &keys.post_quantum
+        ));
+    }
+
+    #[test]
+    fn each_ca_of_the_bundle_gets_its_own_drop_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("ca-certificates.crt");
+        std::fs::write(&bundle, "").unwrap();
+        let source_dir = dir.path().join("source");
+        let ca = EphemeralCa::new().unwrap();
+        assert_eq!(ca.ca_cert_pem().matches("BEGIN CERTIFICATE").count(), 2);
+
+        TrustStore::at(&bundle, &source_dir).install(ca.ca_cert_pem());
+
+        let drop_ins: Vec<String> = std::fs::read_dir(&source_dir)
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        assert_eq!(drop_ins.len(), 2);
+        for drop_in in &drop_ins {
+            assert_eq!(drop_in.matches("BEGIN CERTIFICATE").count(), 1, "{drop_in}");
+            assert!(
+                drop_in.ends_with("-----END CERTIFICATE-----\n"),
+                "{drop_in}"
+            );
+        }
+        let trusted = std::fs::read_to_string(&bundle).unwrap();
+        assert_eq!(trusted.matches("BEGIN CERTIFICATE").count(), 2);
+    }
+
+    fn without_ml_dsa() -> rustls::crypto::CryptoProvider {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let algorithms = provider.signature_verification_algorithms;
+        let mapping: Vec<_> = algorithms
+            .mapping
+            .iter()
+            .filter(|(scheme, _)| {
+                !matches!(
+                    scheme,
+                    SignatureScheme::ML_DSA_44
+                        | SignatureScheme::ML_DSA_65
+                        | SignatureScheme::ML_DSA_87
+                )
+            })
+            .copied()
+            .collect();
+        rustls::crypto::CryptoProvider {
+            signature_verification_algorithms: rustls::crypto::WebPkiSupportedAlgorithms {
+                all: algorithms.all,
+                mapping: Box::leak(mapping.into_boxed_slice()),
+            },
+            ..provider
+        }
+    }
+
+    /// The leaf a client with `provider` gets, after it verified the chain
+    /// against the bundle the workload trusts.
+    fn served_leaf(ca: &EphemeralCa, provider: rustls::crypto::CryptoProvider) -> Vec<u8> {
+        let mut roots = rustls::RootCertStore::empty();
+        use rustls::pki_types::pem::PemObject;
+        for cert in rustls::pki_types::CertificateDer::pem_slice_iter(ca.ca_cert_pem().as_bytes()) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let server_config = crate::tls::server_config()
+            .unwrap()
+            .with_cert_resolver(Arc::new(
+                ca.certified_keys_for_domain("api.example").unwrap(),
+            ));
+        let mut client = rustls::Connection::from(
+            rustls::ClientConnection::new(
+                Arc::new(client_config),
+                "api.example".try_into().unwrap(),
+            )
+            .unwrap(),
+        );
+        let mut server = rustls::Connection::from(
+            rustls::ServerConnection::new(Arc::new(server_config)).unwrap(),
+        );
+        while client.is_handshaking() || server.is_handshaking() {
+            transfer(&mut client, &mut server);
+            transfer(&mut server, &mut client);
+        }
+        client.peer_certificates().unwrap()[0].to_vec()
+    }
+
+    /// `read_tls` takes at most one buffer of records at a time, and an
+    /// ML-DSA flight is larger than that.
+    fn transfer(from: &mut rustls::Connection, to: &mut rustls::Connection) {
+        let mut wire = Vec::new();
+        from.write_tls(&mut wire).unwrap();
+        let mut rest = wire.as_slice();
+        while !rest.is_empty() {
+            to.read_tls(&mut rest).unwrap();
+            to.process_new_packets().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_client_without_ml_dsa_verifies_the_ecdsa_chain() {
+        let ca = EphemeralCa::new().unwrap();
+        let keys = ca.certified_keys_for_domain("api.example").unwrap();
+        assert_eq!(
+            served_leaf(&ca, without_ml_dsa()),
+            keys.classical.cert[0].to_vec()
+        );
+    }
+
+    #[test]
+    fn a_client_with_ml_dsa_verifies_the_ml_dsa_chain() {
+        let ca = EphemeralCa::new().unwrap();
+        let keys = ca.certified_keys_for_domain("api.example").unwrap();
+        assert_eq!(
+            served_leaf(&ca, rustls::crypto::aws_lc_rs::default_provider()),
+            keys.post_quantum.cert[0].to_vec()
+        );
+    }
+
     #[test]
     fn domain_leaf_carries_authority_key_identifier() {
         // Strict OpenSSL verification rejects a non-self-signed leaf that lacks
         // an AKI extension (`CERTIFICATE_VERIFY_FAILED: Missing Authority Key
         // Identifier`). The MITM leaf must carry one or those TLS stacks fail.
-        let ca = EphemeralCa::new().unwrap();
-        let ck = ca.certified_key_for_domain("api.anthropic.com").unwrap();
-        let leaf = ck.cert[0].as_ref();
-        // authorityKeyIdentifier OID 2.5.29.35, DER-encoded as `06 03 55 1D 23`.
-        const AKI_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1D, 0x23];
-        assert!(
-            leaf.windows(5).any(|w| w == AKI_OID),
-            "leaf cert is missing the authorityKeyIdentifier extension"
-        );
+        for ck in both_chains("api.anthropic.com") {
+            let leaf = ck.cert[0].as_ref();
+            // authorityKeyIdentifier OID 2.5.29.35, DER-encoded as `06 03 55 1D 23`.
+            const AKI_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1D, 0x23];
+            assert!(
+                leaf.windows(5).any(|w| w == AKI_OID),
+                "leaf cert is missing the authorityKeyIdentifier extension"
+            );
+        }
     }
 
     #[test]
     fn ca_carries_subject_key_identifier_for_the_aki_to_reference() {
         // The leaf's AKI points at the CA's SKI; without the SKI the chain
         // identifier linkage strict mode wants is broken.
-        let ca = EphemeralCa::new().unwrap();
-        let ck = ca.certified_key_for_domain("api.anthropic.com").unwrap();
-        let ca_der = ck.cert[1].as_ref();
-        // subjectKeyIdentifier OID 2.5.29.14, DER-encoded as `06 03 55 1D 0E`.
-        const SKI_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1D, 0x0E];
-        assert!(
-            ca_der.windows(5).any(|w| w == SKI_OID),
-            "CA cert is missing the subjectKeyIdentifier extension"
-        );
+        for ck in both_chains("api.anthropic.com") {
+            let ca_der = ck.cert[1].as_ref();
+            // subjectKeyIdentifier OID 2.5.29.14, DER-encoded as `06 03 55 1D 0E`.
+            const SKI_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1D, 0x0E];
+            assert!(
+                ca_der.windows(5).any(|w| w == SKI_OID),
+                "CA cert is missing the subjectKeyIdentifier extension"
+            );
+        }
     }
 
     #[test]
     fn ca_carries_key_usage_extension() {
         // Strict OpenSSL fails the chain with "CA cert does not include key
         // usage extension" unless the CA advertises keyUsage (keyCertSign).
-        let ca = EphemeralCa::new().unwrap();
-        let ck = ca.certified_key_for_domain("api.anthropic.com").unwrap();
-        let ca_der = ck.cert[1].as_ref();
-        // keyUsage OID 2.5.29.15, DER-encoded as `06 03 55 1D 0F`.
-        const KEY_USAGE_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1D, 0x0F];
-        assert!(
-            ca_der.windows(5).any(|w| w == KEY_USAGE_OID),
-            "CA cert is missing the keyUsage extension"
-        );
+        for ck in both_chains("api.anthropic.com") {
+            let ca_der = ck.cert[1].as_ref();
+            // keyUsage OID 2.5.29.15, DER-encoded as `06 03 55 1D 0F`.
+            const KEY_USAGE_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1D, 0x0F];
+            assert!(
+                ca_der.windows(5).any(|w| w == KEY_USAGE_OID),
+                "CA cert is missing the keyUsage extension"
+            );
+        }
     }
 
     #[test]
     fn domain_leaf_carries_extended_key_usage_server_auth() {
         // TLS verifiers expect a server leaf to advertise the serverAuth EKU.
-        let ca = EphemeralCa::new().unwrap();
-        let ck = ca.certified_key_for_domain("api.anthropic.com").unwrap();
-        let leaf = ck.cert[0].as_ref();
-        // extendedKeyUsage OID 2.5.29.37, DER-encoded as `06 03 55 1D 25`.
-        const EKU_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1D, 0x25];
-        assert!(
-            leaf.windows(5).any(|w| w == EKU_OID),
-            "leaf cert is missing the extendedKeyUsage extension"
-        );
+        for ck in both_chains("api.anthropic.com") {
+            let leaf = ck.cert[0].as_ref();
+            // extendedKeyUsage OID 2.5.29.37, DER-encoded as `06 03 55 1D 25`.
+            const EKU_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x1D, 0x25];
+            assert!(
+                leaf.windows(5).any(|w| w == EKU_OID),
+                "leaf cert is missing the extendedKeyUsage extension"
+            );
+        }
     }
 
     #[test]
@@ -552,7 +800,10 @@ mod tests {
             Some("crt"),
             "update-ca-certificates reads only *.crt"
         );
-        assert_eq!(std::fs::read_to_string(&sources[0]).unwrap(), pem);
+        assert_eq!(
+            std::fs::read_to_string(&sources[0]).unwrap(),
+            format!("{pem}\n")
+        );
     }
 
     #[test]

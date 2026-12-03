@@ -1798,7 +1798,7 @@ mod tests {
         apply_policy_frame(&frame.to_string(), &state)
             .await
             .unwrap();
-        assert_eq!(state.extra_ca_certs.read().unwrap().len(), 1);
+        assert_eq!(state.extra_ca_certs.read().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -3920,7 +3920,7 @@ mod tests {
         // Generate test cert/key PEM using rcgen
         let cert = rcgen::generate_simple_self_signed(vec!["test".to_string()]).unwrap();
         let cert_pem = cert.cert.pem();
-        let key_pem = cert.key_pair.serialize_pem();
+        let key_pem = cert.signing_key.serialize_pem();
 
         tokio::spawn(async move {
             let (stream, _peer) = listener.accept().await.unwrap();
@@ -4019,7 +4019,7 @@ mod tests {
 
         let cert = rcgen::generate_simple_self_signed(vec!["test".to_string()]).unwrap();
         let cert_pem = cert.cert.pem();
-        let key_pem = cert.key_pair.serialize_pem();
+        let key_pem = cert.signing_key.serialize_pem();
 
         let policy_json = serde_json::json!({
             "network": {
@@ -4579,7 +4579,7 @@ mod tests {
         // Generate self-signed cert for testing (EC key — rcgen can't do RSA without extra features)
         let cert = rcgen::generate_simple_self_signed(vec!["test".to_string()]).unwrap();
         let cert_pem = cert.cert.pem();
-        let key_pem = cert.key_pair.serialize_pem();
+        let key_pem = cert.signing_key.serialize_pem();
 
         // Simulate the exact structure the Go CLI writes to the Docker volume
         let policy_json = format!(

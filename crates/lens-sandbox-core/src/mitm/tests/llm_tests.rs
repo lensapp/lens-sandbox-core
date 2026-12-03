@@ -193,10 +193,6 @@ async fn run_on(
 ) -> Outcome {
     use tokio::net::TcpListener;
 
-    rustls::crypto::ring::default_provider()
-        .install_default()
-        .ok();
-
     let ca = EphemeralCa::new().unwrap();
 
     // The backend, answering on its own name.
