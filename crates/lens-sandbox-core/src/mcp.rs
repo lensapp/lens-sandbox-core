@@ -12,9 +12,7 @@
 //! here as an ordinary body this door reads.
 
 use serde_json::{Map, Value};
-use tokio::io::{AsyncRead, AsyncWrite};
 
-use crate::http_body::BodyFraming;
 use crate::policy_schema::McpMatcher;
 use crate::routing::glob_matches;
 
@@ -421,31 +419,6 @@ pub fn ensure_carries_an_mcp_message(method: &str) -> Result<(), String> {
     Err(format!(
         "an MCP rule reads a POST body, so a {method} request carries no message it can judge"
     ))
-}
-
-/// Buffer the request body an MCP rule must read.
-///
-/// Bounded by [`crate::http_body::MAX_JUDGED_BODY_BYTES`], and a body over that
-/// is refused rather than truncated.
-pub async fn read_body_for_inspection<C>(
-    tls_client: &mut C,
-    header_str: &str,
-    method: &str,
-    framing: BodyFraming,
-    held: Option<Vec<u8>>,
-) -> Result<Vec<u8>, String>
-where
-    C: AsyncRead + AsyncWrite + Unpin,
-{
-    ensure_carries_an_mcp_message(method)?;
-    crate::http_body::read_for_inspection(
-        tls_client,
-        header_str,
-        framing,
-        crate::http_body::MAX_JUDGED_BODY_BYTES,
-        held,
-    )
-    .await
 }
 
 #[cfg(test)]
@@ -980,39 +953,6 @@ mod tests {
         let err = super::judge(&head, call("read_file").as_bytes(), &[&rule])
             .expect_err("a folded value must not be compared piecemeal");
         assert!(err.contains("folded"), "{err}");
-    }
-
-    #[tokio::test]
-    async fn a_body_over_the_inspection_limit_is_refused() {
-        // The limit is what makes the rules affordable, so it has to hold: a body
-        // above it is refused rather than truncated, because a rule cannot be
-        // judged against bytes the proxy declined to read.
-        let oversized = crate::http_body::MAX_JUDGED_BODY_BYTES + 1;
-        let head = format!(
-            "POST /mcp HTTP/1.1\r\nHost: x\r\nMCP-Protocol-Version: 2026-07-28\r\nContent-Length: {oversized}"
-        );
-        let (mut near, mut far) = tokio::io::duplex(64 * 1024);
-        let writer = tokio::spawn(async move {
-            use tokio::io::AsyncWriteExt as _;
-            // The reader gives up at the limit, so this write half is expected to
-            // break part way through.
-            let _ = far.write_all(&vec![b'x'; oversized]).await;
-        });
-
-        let err = read_body_for_inspection(
-            &mut near,
-            &head,
-            "POST",
-            BodyFraming::Fixed(oversized as u64),
-            None,
-        )
-        .await
-        .expect_err("a body over the limit must be refused");
-        assert!(
-            err.contains(&crate::http_body::MAX_JUDGED_BODY_BYTES.to_string()),
-            "the reason must name the limit so the need is visible: {err}"
-        );
-        writer.abort();
     }
 
     #[test]

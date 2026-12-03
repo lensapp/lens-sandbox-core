@@ -36,6 +36,8 @@ pub mod config;
 #[cfg(feature = "proxy")]
 pub mod connector;
 #[cfg(feature = "proxy")]
+pub mod decision;
+#[cfg(feature = "proxy")]
 pub mod dns;
 #[cfg(feature = "proxy")]
 pub mod egress;

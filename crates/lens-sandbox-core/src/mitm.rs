@@ -11,6 +11,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::ca::EphemeralCa;
+use crate::decision::grants_an_upgrade;
 use crate::http_body::{BodyFraming, determine_body_framing};
 use crate::policy_schema::GraphqlMatcher;
 use crate::proxy::CredentialInjection;
@@ -508,24 +509,6 @@ where
     };
     audit_frame_denial(ctx, target_host, true, meta, denial);
     Ok(())
-}
-
-/// Whether these rules cover a subscription, the operation an upgrade exists to
-/// carry.
-///
-/// A rule written for HTTP queries can match a handshake head as well — the
-/// handshake is a `GET`, and a rule may name no method. Granting on that would
-/// hand out a long-lived socket its author never asked for, so the grant stays
-/// tied to the operation it is documented to enable. What crosses the socket is
-/// judged by every rule that covers the head, this one included.
-fn grants_an_upgrade(matchers: &[&GraphqlMatcher]) -> bool {
-    matchers.iter().any(|matcher| {
-        matches!(
-            matcher.operation_type,
-            crate::policy_schema::GraphqlOperationTypeMatcher::Subscription
-                | crate::policy_schema::GraphqlOperationTypeMatcher::Any
-        )
-    })
 }
 
 /// Record a client operation that the route's GraphQL rules refused mid-stream.
@@ -1637,122 +1620,22 @@ where
     // Enforce HTTP rules. A body-reading rule needs the body, which is still on
     // the socket unless a refused call read it: both doors read the head one
     // byte at a time, so nothing of the body has been consumed before.
-    let mut graphql_frames: Vec<GraphqlMatcher> = Vec::new();
-    let mut mcp_request: Option<crate::mcp::RequestInfo> = None;
-    match crate::routing::classify_http_request(ctx.http_rules, method, path) {
-        crate::routing::HttpRuleOutcome::Allow => {
-            // An upgrade replaces the head this rule judged with a raw pipe, and
-            // everything the client then sends would reach the origin judged by
-            // nothing. Only a GraphQL rule can go on judging an upgraded
-            // connection, so any other rule-carrying route refuses one.
-            if is_upgrade && !ctx.http_rules.is_empty() {
+    let (mut graphql_frames, mut mcp_request): (Vec<GraphqlMatcher>, _) =
+        match crate::decision::judge_rules_reading(
+            ctx.http_rules,
+            &crate::decision::RequestHead::parse(&header_str, crate::routing::Scheme::Https),
+            &mut tls_client,
+            &mut buffered_body,
+        )
+        .await
+        {
+            Ok(admitted) => (admitted.frames.into_iter().cloned().collect(), admitted.mcp),
+            Err(denied) => {
                 return Err(facts
-                    .deny(
-                        &mut tls_client,
-                        "upgrade_denied",
-                        "connection upgrade is not allowed on a route that carries HTTP rules",
-                    )
+                    .deny(&mut tls_client, denied.flag, &denied.reason)
                     .await);
             }
-        }
-        crate::routing::HttpRuleOutcome::NoMatch => {
-            return Err(facts
-                .deny(
-                    &mut tls_client,
-                    "http_rule_denied",
-                    "no HTTP rule permits this method and path",
-                )
-                .await);
-        }
-        crate::routing::HttpRuleOutcome::Conflict => {
-            return Err(facts
-                .deny(&mut tls_client, "http_rule_denied", CONFLICT_REASON)
-                .await);
-        }
-        // The handshake of an upgrade carries no operation — the frames do. The
-        // rules that cover this head go on to judge each one of them.
-        crate::routing::HttpRuleOutcome::Graphql(matchers) if is_upgrade => {
-            // A handshake declares no body (RFC 6455 §4.1). A declared one would
-            // be relayed as a body while the response is awaited, which hands the
-            // origin the frames before a rule has read a single one.
-            if body_mode != BodyFraming::None {
-                return Err(facts
-                    .deny(
-                        &mut tls_client,
-                        "upgrade_denied",
-                        "a connection upgrade must not declare a request body",
-                    )
-                    .await);
-            }
-            if !grants_an_upgrade(&matchers) {
-                return Err(facts
-                    .deny(
-                        &mut tls_client,
-                        "upgrade_denied",
-                        "no GraphQL rule here covers a subscription, so no rule grants an upgrade",
-                    )
-                    .await);
-            }
-            graphql_frames = matchers.into_iter().cloned().collect();
-        }
-        crate::routing::HttpRuleOutcome::Graphql(matchers) => {
-            let body = match crate::graphql::read_body_for_inspection(
-                &mut tls_client,
-                &header_str,
-                method,
-                body_mode,
-                buffered_body.take(),
-            )
-            .await
-            {
-                Ok(body) => body,
-                Err(reason) => {
-                    return Err(facts.deny(&mut tls_client, "graphql_denied", &reason).await);
-                }
-            };
-            // The raw target, not the normalized path: a GraphQL GET carries its
-            // document in the query string that normalization strips.
-            if let Err(reason) = crate::graphql::check_request(method, raw_path, &body, &matchers) {
-                return Err(facts.deny(&mut tls_client, "graphql_denied", &reason).await);
-            }
-            buffered_body = Some(body);
-        }
-        // MCP has no WebSocket: its streams are SSE responses to a `POST`. So no
-        // MCP rule can go on judging a raw pipe, and none grants one.
-        crate::routing::HttpRuleOutcome::Mcp(_) if is_upgrade => {
-            return Err(facts
-                .deny(
-                    &mut tls_client,
-                    "upgrade_denied",
-                    "an MCP rule never grants a connection upgrade",
-                )
-                .await);
-        }
-        crate::routing::HttpRuleOutcome::Mcp(matchers) => {
-            let body = match crate::mcp::read_body_for_inspection(
-                &mut tls_client,
-                &header_str,
-                method,
-                body_mode,
-                buffered_body.take(),
-            )
-            .await
-            {
-                Ok(body) => body,
-                Err(reason) => {
-                    return Err(facts.deny(&mut tls_client, "mcp_denied", &reason).await);
-                }
-            };
-            let info = match crate::mcp::judge(&header_str, &body, &matchers) {
-                Ok(info) => info,
-                Err(reason) => {
-                    return Err(facts.deny(&mut tls_client, "mcp_denied", &reason).await);
-                }
-            };
-            mcp_request = Some(info);
-            buffered_body = Some(body);
-        }
-    }
+        };
 
     guard_placeholders(&mut tls_client, &facts).await?;
 

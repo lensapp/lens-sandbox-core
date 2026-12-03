@@ -475,6 +475,23 @@ fn json_matches(
     })
 }
 
+/// A body already read in full, as [`read_body`] would have read it off the
+/// socket: an upgrade carries a stream, and a compressed or oversized body is
+/// not checked, so a caller without a socket fails closed where a door does.
+pub(crate) fn held_body<'a>(head: &str, body: &'a [u8]) -> Body<'a> {
+    if crate::mitm::is_upgrade_request(head) {
+        Body::Unreadable(UnreadBody::Stream)
+    } else if body.is_empty() {
+        Body::Read(body)
+    } else if crate::http_body::content_coding(head).is_some() {
+        Body::Unreadable(UnreadBody::Compressed)
+    } else if body.len() > crate::http_body::MAX_REFUSED_CALL_BODY_BYTES {
+        Body::Unreadable(UnreadBody::TooLarge)
+    } else {
+        Body::Read(body)
+    }
+}
+
 /// Read the body of the request whose head is `head` for a refused call: the
 /// bytes with `Transfer-Encoding` undone, or the reason they cannot be read,
 /// named before anything is read where the head says it. An absent body is
