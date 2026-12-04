@@ -23,6 +23,7 @@ proxy = [
     "dep:tokio-rustls",
     "dep:rustls",
     "dep:webpki-roots",
+    "dep:rustls-native-certs",
     "dep:aws-sigv4",
     "dep:aws-credential-types",
     "dep:sha2",
@@ -42,6 +43,7 @@ channel = ["dep:tonic", "dep:bytes", "dep:tonic-build"]
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
+rustls-native-certs = { version = "0.8", optional = true }
 tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake", "rustls-tls-native-roots"], optional = true }
 futures-util = { version = "0.3", optional = true }
 serde = { version = "1", features = ["derive"] }

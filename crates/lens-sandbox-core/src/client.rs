@@ -206,8 +206,17 @@ async fn connect_and_run(
     // stream in TLS when the request URI is wss://. ws:// and our
     // ws://-rewritten vsock URLs go through it as plain MaybeTlsStream,
     // so the wss production path is bit-for-bit identical to pre-seam.
+    let tls = match hub_tls() {
+        Ok(tls) => tls,
+        Err(e) => {
+            tracing::error!("TLS config for the WebSocket failed: {e}");
+            return ConnectionResult::Rejected;
+        }
+    };
     let ws_stream =
-        match tokio_tungstenite::client_async_tls_with_config(request, stream, None, None).await {
+        match tokio_tungstenite::client_async_tls_with_config(request, stream, None, Some(tls))
+            .await
+        {
             Ok((stream, _response)) => stream,
             Err(e) => {
                 let is_auth_rejection = matches!(
@@ -333,6 +342,15 @@ async fn connect_and_run(
 /// connection ([`ProxyState::hold_unwritten`]): a connection lost with a
 /// refusal still queued must not lose its count. Anything else unwritten is
 /// let go.
+/// The TLS of the hub WebSocket: the system's roots, as tungstenite trusts by default, over [`crate::tls::provider`].
+fn hub_tls() -> Result<tokio_tungstenite::Connector, rustls::Error> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    Ok(tokio_tungstenite::Connector::Rustls(Arc::new(
+        crate::tls::client_config_trusting(roots)?,
+    )))
+}
+
 async fn write_messages<S: futures_util::Sink<Message>>(
     write: S,
     mut rx: mpsc::UnboundedReceiver<String>,
