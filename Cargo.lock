@@ -1294,6 +1294,7 @@ dependencies = [
  "rand 0.9.4",
  "rcgen",
  "rustls",
+ "rustls-native-certs",
  "schemars",
  "serde",
  "serde_json",
