@@ -586,7 +586,7 @@ pub fn build_ephemeral_server_config(
     let certified_key = ca
         .certified_key_for_domain(target_host)
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
-    let mut server_config = ServerConfig::builder()
+    let mut server_config = crate::tls::server_config()?
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(SingleCertResolver(certified_key)));
     server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -2225,21 +2225,12 @@ where
         .map_err(|e| e.to_string())
 }
 
-/// Upstream TLS phase: wrap a TCP stream (direct or tunnel) with TLS.
-/// `test_root_store` overrides webpki roots — only used in tests.
-/// When `client_cert` is provided, adds the CA certs to the root store and
-/// uses client certificate authentication for mTLS.
-/// `extra_ca_certs` adds additional trusted CAs (e.g. proxy CA for self-signed upstream).
-async fn connect_upstream_tls<S>(
-    upstream: S,
-    target_host: &str,
+/// The client config of an upstream TLS connection, with the roots it trusts and its client certificate.
+fn upstream_client_config(
     test_root_store: Option<rustls::RootCertStore>,
     client_cert: Option<&crate::proxy::ClientCertConfig>,
     extra_ca_certs: &[rustls::pki_types::CertificateDer<'static>],
-) -> Result<tokio_rustls::client::TlsStream<S>, Box<dyn std::error::Error + Send + Sync>>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+) -> Result<rustls::ClientConfig, Box<dyn std::error::Error + Send + Sync>> {
     let mut root_store = test_root_store.unwrap_or_else(|| {
         let mut store = rustls::RootCertStore::empty();
         store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -2260,17 +2251,32 @@ where
         let _ = root_store.add(cert.clone());
     }
 
-    let client_config = if let Some(cc) = client_cert {
-        rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
+    let builder = crate::tls::client_config()?.with_root_certificates(root_store);
+    Ok(if let Some(cc) = client_cert {
+        builder
             .with_client_auth_cert(cc.cert_chain.clone(), cc.private_key.clone_key())
             .map_err(|e| format!("failed to configure client auth: {e}"))?
     } else {
-        rustls::ClientConfig::builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth()
-    };
+        builder.with_no_client_auth()
+    })
+}
 
+/// Upstream TLS phase: wrap a TCP stream (direct or tunnel) with TLS.
+/// `test_root_store` overrides webpki roots — only used in tests.
+/// When `client_cert` is provided, adds the CA certs to the root store and
+/// uses client certificate authentication for mTLS.
+/// `extra_ca_certs` adds additional trusted CAs (e.g. proxy CA for self-signed upstream).
+async fn connect_upstream_tls<S>(
+    upstream: S,
+    target_host: &str,
+    test_root_store: Option<rustls::RootCertStore>,
+    client_cert: Option<&crate::proxy::ClientCertConfig>,
+    extra_ca_certs: &[rustls::pki_types::CertificateDer<'static>],
+) -> Result<tokio_rustls::client::TlsStream<S>, Box<dyn std::error::Error + Send + Sync>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let client_config = upstream_client_config(test_root_store, client_cert, extra_ca_certs)?;
     let connector = TlsConnector::from(Arc::new(client_config));
     let server_name = ServerName::try_from(target_host.to_string())?;
     Ok(connector.connect(server_name, upstream).await?)
@@ -2624,6 +2630,28 @@ mod tests {
     use super::*;
     use crate::proxy::CredentialInjection;
     use std::time::Duration;
+
+    #[test]
+    fn given_an_upstream_when_lns_dials_it_then_the_hybrid_post_quantum_group_comes_first() {
+        let config = upstream_client_config(None, None, &[]).unwrap();
+
+        assert_eq!(
+            config.crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[test]
+    fn given_a_workload_when_it_reaches_the_mitm_then_the_hybrid_post_quantum_group_comes_first() {
+        let ca = EphemeralCa::new().unwrap();
+
+        let config = build_ephemeral_server_config(&ca, "api.example.com").unwrap();
+
+        assert_eq!(
+            config.crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
 
     fn make_test_state_with_placeholder(
         credential_id: &str,
@@ -3295,7 +3323,7 @@ mod tests {
     ) -> (String, String, Vec<serde_json::Value>) {
         use tokio::net::TcpListener;
 
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
             .ok();
 
@@ -3686,7 +3714,7 @@ mod tests {
     ) {
         use tokio::net::TcpListener;
 
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
             .ok();
 
@@ -3760,7 +3788,7 @@ mod tests {
     ) -> (Result<(String, Option<Vec<u8>>), String>, String, bool) {
         use tokio::net::TcpListener;
 
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
             .ok();
 
@@ -3966,7 +3994,7 @@ mod tests {
     ) -> (bool, String, Vec<serde_json::Value>) {
         use tokio::net::TcpListener;
 
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
             .ok();
 
@@ -6466,7 +6494,7 @@ mod tests {
     ) -> (String, String, Vec<serde_json::Value>) {
         use tokio::net::TcpListener;
 
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
             .ok();
 
@@ -6994,7 +7022,7 @@ mod tests {
         // Host arms a URI placeholder via state mutation; we can't reuse
         // the HostResponse::ArmAndAllow branch (which writes header
         // injections), so do it inline.
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
             .ok();
 
@@ -7137,7 +7165,7 @@ mod tests {
         // One request that carries placeholders for two distinct
         // credentials must trigger a dialog per credential, not a single
         // dialog that arbitrarily 403s the other as `policy-frame-missing`.
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
             .ok();
 
@@ -7328,7 +7356,7 @@ mod tests {
         // destination can only be tested against one here, at the dial. Dialling
         // bare would let the same deny hold on the transparent door — which sees
         // an address — and not on this one, and the workload picks the door.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let ca = EphemeralCa::new().unwrap();
         let (state, _rx) = crate::proxy::tests::test_state();
         state.policy.write().unwrap().tcp_egress = crate::routing::parse_tcp_egress(

@@ -45,7 +45,7 @@ fn state() -> Arc<ProxyState> {
 }
 
 async fn sandbox() -> Sandbox {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let pki = ChannelPki::generate(["agent"]).unwrap();
     let keys = dir.path().join("keys");
