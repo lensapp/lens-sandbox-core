@@ -5052,6 +5052,19 @@ pub(crate) mod tests {
     use crate::blocked::tests::assert_blocked;
 
     #[test]
+    fn given_a_sandbox_upstream_when_the_proxy_dials_it_then_the_hybrid_post_quantum_group_comes_first()
+     {
+        let (state, _rx) = test_state();
+
+        let connector = get_or_build_sandbox_tls_connector(&state).unwrap();
+
+        assert_eq!(
+            connector.config().crypto_provider().kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    #[test]
     fn listen_addrs_keeps_loopback_first_and_reuses_its_port() {
         let primary = SocketAddr::from(([127, 0, 0, 1], 3129));
         let extra = vec!["169.254.32.1".parse().unwrap()];
