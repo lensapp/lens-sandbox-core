@@ -336,12 +336,6 @@ async fn connect_and_run(
     ConnectionResult::Disconnected(close_code)
 }
 
-/// Writes the messages `rx` carries to the connection until `stop` fires, or
-/// its sender drops, or a write fails. The failure events it did not write,
-/// the one being written and those still queued, are then held for the next
-/// connection ([`ProxyState::hold_unwritten`]): a connection lost with a
-/// refusal still queued must not lose its count. Anything else unwritten is
-/// let go.
 /// The TLS of the hub WebSocket: the system's roots, as tungstenite trusts by default, over [`crate::tls::provider`].
 fn hub_tls() -> Result<tokio_tungstenite::Connector, rustls::Error> {
     let mut roots = rustls::RootCertStore::empty();
@@ -351,6 +345,12 @@ fn hub_tls() -> Result<tokio_tungstenite::Connector, rustls::Error> {
     )))
 }
 
+/// Writes the messages `rx` carries to the connection until `stop` fires, or
+/// its sender drops, or a write fails. The failure events it did not write,
+/// the one being written and those still queued, are then held for the next
+/// connection ([`ProxyState::hold_unwritten`]): a connection lost with a
+/// refusal still queued must not lose its count. Anything else unwritten is
+/// let go.
 async fn write_messages<S: futures_util::Sink<Message>>(
     write: S,
     mut rx: mpsc::UnboundedReceiver<String>,
