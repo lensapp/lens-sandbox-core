@@ -311,7 +311,7 @@ impl EphemeralCa {
         let key_der = PrivatePkcs8KeyDer::from(domain_key.serialize_der());
 
         let signing_key =
-            rustls::crypto::ring::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(key_der))?;
+            rustls::crypto::aws_lc_rs::sign::any_ecdsa_type(&PrivateKeyDer::Pkcs8(key_der))?;
 
         let certified_key = Arc::new(rustls::sign::CertifiedKey::new(
             vec![cert_der, self.ca_cert_der.clone()],

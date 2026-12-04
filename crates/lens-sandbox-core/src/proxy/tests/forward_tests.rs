@@ -64,7 +64,7 @@ async fn mtls_origin() -> (
     tokio::net::TcpListener,
     tokio_rustls::TlsAcceptor,
 ) {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .ok();
     let ca_key = rcgen::KeyPair::generate().unwrap();

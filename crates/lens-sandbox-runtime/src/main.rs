@@ -8,7 +8,7 @@ async fn main() -> std::process::ExitCode {
         .init();
     // A build can hold more than one rustls provider, and rustls then picks
     // none.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let error = match lens_sandbox_runtime::linux::config::RuntimeConfig::from_env() {
         Ok(config) => lens_sandbox_runtime::linux::run(config).await,
         Err(error) => error,

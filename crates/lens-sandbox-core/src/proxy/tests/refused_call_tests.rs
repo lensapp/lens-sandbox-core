@@ -65,7 +65,7 @@ async fn proxy_under(
     mpsc::UnboundedReceiver<String>,
     tokio::task::JoinHandle<String>,
 ) {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .ok();
     let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

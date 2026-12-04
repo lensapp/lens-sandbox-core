@@ -121,7 +121,7 @@ mod tests {
     fn test_pki() -> TestPki {
         // The dev-dependency on the supervisor adds a second rustls provider,
         // and the test server takes the default.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);

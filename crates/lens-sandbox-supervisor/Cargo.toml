@@ -20,5 +20,5 @@ tracing = "0.1"
 
 [dev-dependencies]
 hickory-proto = "0.26"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
 serde_json = "1"

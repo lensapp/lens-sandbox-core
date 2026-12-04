@@ -22,7 +22,7 @@ fn real_keys() -> AwsSigv4Config {
 /// A proxy that re-signs `HOST`, whose dials reach an origin that answers one
 /// request with `OK`. The handle gives the head the origin was sent.
 async fn signing_origin() -> (Arc<ProxyState>, tokio::task::JoinHandle<String>) {
-    rustls::crypto::ring::default_provider()
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .ok();
     let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

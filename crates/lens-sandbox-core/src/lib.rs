@@ -91,6 +91,8 @@ pub mod sock_mark;
 #[cfg(feature = "proxy")]
 pub mod temp_files;
 #[cfg(feature = "proxy")]
+pub mod tls;
+#[cfg(feature = "proxy")]
 pub mod token_answer;
 #[cfg(feature = "proxy")]
 pub mod transparent;

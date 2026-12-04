@@ -265,7 +265,7 @@ mod tests {
     }
 
     fn harness(state: Arc<ProxyState>, is_own_address: fn(IpAddr) -> bool) -> Harness {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let pki = ChannelPki::generate(["agent"]).unwrap();
         let (calls_tx, calls) = mpsc::unbounded_channel();
         let incoming = TcpIncoming::bind("127.0.0.1:0".parse().unwrap()).unwrap();
