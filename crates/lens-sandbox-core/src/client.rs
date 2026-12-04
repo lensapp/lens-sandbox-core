@@ -206,17 +206,19 @@ async fn connect_and_run(
     // stream in TLS when the request URI is wss://. ws:// and our
     // ws://-rewritten vsock URLs go through it as plain MaybeTlsStream,
     // so the wss production path is bit-for-bit identical to pre-seam.
-    let tls = match hub_tls() {
+    let tls = match hub_tls(&scheme, rustls_native_certs::load_native_certs) {
         Ok(tls) => tls,
-        Err(e) => {
-            tracing::error!("TLS config for the WebSocket failed: {e}");
+        Err(e @ HubTlsError::NoRoots(_)) => {
+            tracing::warn!("WebSocket connection failed (will retry): {e}");
+            return ConnectionResult::Disconnected(None);
+        }
+        Err(e @ HubTlsError::Config(_)) => {
+            tracing::error!("{e}");
             return ConnectionResult::Rejected;
         }
     };
     let ws_stream =
-        match tokio_tungstenite::client_async_tls_with_config(request, stream, None, Some(tls))
-            .await
-        {
+        match tokio_tungstenite::client_async_tls_with_config(request, stream, None, tls).await {
             Ok((stream, _response)) => stream,
             Err(e) => {
                 let is_auth_rejection = matches!(
@@ -336,13 +338,53 @@ async fn connect_and_run(
     ConnectionResult::Disconnected(close_code)
 }
 
-/// The TLS of the hub WebSocket: the system's roots, as tungstenite trusts by default, over [`crate::tls::provider`].
-fn hub_tls() -> Result<tokio_tungstenite::Connector, rustls::Error> {
+/// Why the hub WebSocket has no TLS config.
+#[derive(Debug)]
+enum HubTlsError {
+    NoRoots(Vec<rustls_native_certs::Error>),
+    Config(rustls::Error),
+}
+
+impl std::fmt::Display for HubTlsError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoRoots(errors) => {
+                write!(
+                    f,
+                    "no native root CA certificates found (errors: {errors:?})"
+                )
+            }
+            Self::Config(e) => write!(f, "TLS config for the WebSocket failed: {e}"),
+        }
+    }
+}
+
+impl From<rustls::Error> for HubTlsError {
+    fn from(e: rustls::Error) -> Self {
+        Self::Config(e)
+    }
+}
+
+/// The TLS of a wss:// hub WebSocket over [`crate::tls::provider`], with the roots that `load` reads, as tungstenite trusted them; other schemes read no roots.
+fn hub_tls(
+    scheme: &str,
+    load: impl FnOnce() -> rustls_native_certs::CertificateResult,
+) -> Result<Option<tokio_tungstenite::Connector>, HubTlsError> {
+    if scheme != "wss" {
+        return Ok(None);
+    }
+    let loaded = load();
+    for error in &loaded.errors {
+        tracing::warn!("native root CA certificate loading error: {error}");
+    }
     let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-    Ok(tokio_tungstenite::Connector::Rustls(Arc::new(
+    roots.add_parsable_certificates(loaded.certs);
+    if roots.is_empty() {
+        return Err(HubTlsError::NoRoots(loaded.errors));
+    }
+    Ok(Some(tokio_tungstenite::Connector::Rustls(Arc::new(
         crate::tls::client_config_trusting(roots)?,
-    )))
+    ))))
 }
 
 /// Writes the messages `rx` carries to the connection until `stop` fires, or
@@ -1686,6 +1728,27 @@ fn parse_forward_certs(
 #[allow(clippy::result_large_err)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_a_ws_or_vsock_hub_when_its_tls_is_built_then_no_root_store_is_read() {
+        for scheme in ["ws", "vsock"] {
+            let tls = hub_tls(scheme, || panic!("{scheme} read the root store")).unwrap();
+
+            assert!(tls.is_none(), "{scheme} got a TLS connector");
+        }
+    }
+
+    #[test]
+    fn given_a_wss_hub_and_no_root_certificates_when_its_tls_is_built_then_the_error_says_so() {
+        let error = hub_tls("wss", rustls_native_certs::CertificateResult::default)
+            .err()
+            .unwrap();
+
+        assert_eq!(
+            error.to_string(),
+            "no native root CA certificates found (errors: [])"
+        );
+    }
     use std::net::SocketAddr;
     use tokio::net::TcpListener;
     use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
