@@ -142,6 +142,9 @@ pub struct NetworkPolicy {
     /// pointing into a superseded policy's table. `Arc` because every
     /// intercepted request reads it and none of them modifies it.
     pub llm: Arc<crate::llm::LlmRouting>,
+    /// The registries whose package downloads are checked against the
+    /// blocklist the embedder sets (see [`crate::package_gate`]).
+    pub package_gate: Arc<crate::package_gate::PackageGate>,
     /// Bumped every time the policy is (re)applied. The DNS stub captures it
     /// when it authorizes a lookup and hands it back at pin-insertion time; an
     /// in-flight answer whose generation no longer matches is dropped, so a
@@ -162,6 +165,7 @@ impl NetworkPolicy {
             tcp_egress,
             udp_egress,
             llm,
+            package_gate,
             pins: _,       // runtime state owned by apply_network_policy
             generation: _, // ditto
         } = self;
@@ -171,6 +175,7 @@ impl NetworkPolicy {
             && *tcp_egress == other.tcp_egress
             && *udp_egress == other.udp_egress
             && *llm == other.llm
+            && *package_gate == other.package_gate
     }
 }
 
@@ -186,6 +191,7 @@ impl Default for NetworkPolicy {
             tcp_egress: Vec::new(),
             udp_egress: Vec::new(),
             llm: Arc::new(crate::llm::LlmRouting::default()),
+            package_gate: Arc::default(),
             pins: HashMap::new(),
             generation: 0,
         }
@@ -260,6 +266,9 @@ pub struct ProxyState {
     /// Credential injections received via policy — maps domain to headers.
     /// Used for MITM header injection in the sandbox proxy.
     pub credential_injections: RwLock<HashMap<String, Vec<CredentialInjection>>>,
+    /// The known-malicious packages the package gate refuses; `None` until the
+    /// embedder sets a list, and until then every gated download is refused.
+    package_blocklist: RwLock<Option<Arc<crate::package_gate::VersionedBlocklist>>>,
     /// Ephemeral CA for MITM TLS interception — lazily initialized on first
     /// policy with credentials or HTTP rules.
     pub ephemeral_ca: std::sync::OnceLock<Arc<crate::ca::EphemeralCa>>,
@@ -448,6 +457,102 @@ impl ProxyState {
         self.block_label
             .set(label.to_string())
             .map_err(|_| "the block label is already set".to_string())
+    }
+
+    /// Replace the list of known-malicious packages the package gate refuses.
+    /// An embedder that ships a list sets it before the client connects.
+    pub fn set_package_blocklist(&self, list: crate::package_gate::VersionedBlocklist) {
+        *self.package_blocklist.write().unwrap() = Some(Arc::new(list));
+    }
+
+    pub fn package_blocklist_version(&self) -> Option<String> {
+        self.package_blocklist
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|held| held.version().to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_package_blocklist(
+        &self,
+    ) -> Option<Arc<crate::package_gate::VersionedBlocklist>> {
+        self.package_blocklist.read().unwrap().clone()
+    }
+
+    /// Change the held list of version `base` into `version`. Another held
+    /// version, none, or a `version` that is not a list version keeps what is
+    /// held and is returned. The new list is built outside the lock, so
+    /// downloads are not held up while it is.
+    pub(crate) fn change_package_blocklist(
+        &self,
+        base: &str,
+        version: String,
+        add: &crate::package_gate::PackageBlocklist,
+        remove: &crate::package_gate::PackageBlocklist,
+    ) -> Result<(), Option<String>> {
+        let current = self.package_blocklist.read().unwrap().clone();
+        let current = match current {
+            Some(current) if current.version() == base => current,
+            other => return Err(other.map(|current| current.version().to_string())),
+        };
+        let changed = crate::package_gate::VersionedBlocklist::new(
+            version,
+            current.list().changed_by(add, remove),
+        )
+        .map_err(|e| {
+            tracing::error!("package_blocklist_delta refused: {e}");
+            Some(current.version().to_string())
+        })?;
+        let mut held = self.package_blocklist.write().unwrap();
+        match held.as_ref() {
+            Some(still) if Arc::ptr_eq(still, &current) => {
+                tracing::info!(
+                    version = changed.version(),
+                    entries = changed.list().len(),
+                    "package blocklist changed"
+                );
+                *held = Some(Arc::new(changed));
+                Ok(())
+            }
+            other => Err(other.map(|replaced| replaced.version().to_string())),
+        }
+    }
+
+    /// The refusal of `method` to `target` on `target_host` when it downloads
+    /// a package the gate refuses, or a gated package before any list is set.
+    pub(crate) fn package_gate_refusal(
+        &self,
+        target_host: &str,
+        method: &str,
+        target: &str,
+    ) -> Option<crate::blocked::BlockReason> {
+        let gate = self.policy.read().unwrap().package_gate.clone();
+        let download = gate.download(target_host, method, target)?;
+        match self.package_blocklist.read().unwrap().as_deref() {
+            None => Some(crate::blocked::BlockReason::package_list_missing(download)),
+            Some(held) if held.list().blocks(&download) => {
+                Some(crate::blocked::BlockReason::malicious_package(download))
+            }
+            Some(_) => None,
+        }
+    }
+
+    /// Whether a connection to this host opens its upstream tunnel only for a
+    /// request it forwards: a token answer or a package refusal is given
+    /// locally, so an upstream that refuses the host cannot fail it.
+    pub(crate) fn opens_tunnel_on_demand(&self, target_host: &str) -> bool {
+        self.intercept_for_token_answer(target_host) || self.intercept_for_package_gate(target_host)
+    }
+
+    /// Whether the package gate checks downloads from this host, so the
+    /// connection has to be intercepted for them to be checked.
+    pub(crate) fn intercept_for_package_gate(&self, target_host: &str) -> bool {
+        self.policy
+            .read()
+            .unwrap()
+            .package_gate
+            .claims_host(target_host)
     }
 
     /// The product label for a block response, if the embedder set one.
@@ -841,6 +946,7 @@ impl ProxyState {
             deny_dedup: std::sync::Mutex::default(),
             queued_refusals: std::sync::Mutex::default(),
             credential_injections: RwLock::new(HashMap::new()),
+            package_blocklist: RwLock::new(None),
             ephemeral_ca: std::sync::OnceLock::new(),
             client_certs: RwLock::new(HashMap::new()),
             uri_placeholder_injections: RwLock::new(HashMap::new()),
@@ -1421,6 +1527,19 @@ async fn handle_http_forward(
             return refusal.refuse(&mut client, block).await;
         }
         Err(detail) => return refusal.deny(&mut client, &detail).await,
+    }
+
+    if let Some(block) = state.package_gate_refusal(target_host, method, raw_no_query) {
+        tracing::info!(target = %target_host, path = %raw_no_query, reason = block.code(), "HTTP forward proxy request is a refused package download");
+        emit_http_refusal(
+            state,
+            target_host,
+            method,
+            raw_no_query,
+            block.audit_metadata(),
+            actor,
+        );
+        return refusal.refuse(&mut client, block).await;
     }
 
     // An `llm` route claims this request and this door cannot honour it: there is
@@ -2082,11 +2201,12 @@ async fn handle_connect(
             }
         }
         Transport::Upstream => {
-            // The proxy answers this host's token requests itself, so its tunnel
-            // opens only for a request that is forwarded, and an upstream that
-            // refuses the host cannot fail an answer. The CA is made here if it
-            // has to be, since an answer cannot survive a splice.
-            if deferred || state.intercept_for_token_answer(target_host) {
+            // The proxy answers this host's token requests or refuses its package
+            // downloads itself, so its tunnel opens only for a request that is
+            // forwarded, and an upstream that refuses the host cannot fail an
+            // answer. The CA is made here if it has to be, since an answer
+            // cannot survive a splice.
+            if deferred || state.opens_tunnel_on_demand(target_host) {
                 let ca = get_or_init_ca(state)?;
                 client
                     .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -2460,6 +2580,7 @@ fn needs_interception(
         || state.intercept_for_llm(target_host)
         || state.intercept_for_token_answer(target_host)
         || state.intercept_for_refused_calls(target_host)
+        || state.intercept_for_package_gate(target_host)
         || state.aws_signer.matches(target_host)
 }
 
@@ -2593,7 +2714,7 @@ async fn handle_https_forward(
         },
         // The proxy answers this host's token requests itself, so its tunnel
         // opens only for a request that is forwarded — as on the CONNECT door.
-        Transport::Upstream if deferred || state.intercept_for_token_answer(target_host) => {
+        Transport::Upstream if deferred || state.opens_tunnel_on_demand(target_host) => {
             crate::mitm::UpstreamMode::TunnelOnDemand {
                 target: target_host.to_string(),
             }
@@ -2961,6 +3082,13 @@ fn tcp_egress_verdict(
             ..decision
         });
     }
+    if decision.verdict != Verdict::Deny && splices_past_the_package_gate(&policy, hostname, port) {
+        return Some(RawDecision {
+            verdict: Verdict::Deny,
+            reason: TCP_LIFTS_PACKAGE_GATE,
+            ..decision
+        });
+    }
     Some(decision)
 }
 
@@ -2982,6 +3110,21 @@ fn splices_past_a_refused_call(policy: &NetworkPolicy, hostname: &str, port: u16
     };
     if hostname.parse::<IpAddr>().is_ok() {
         live_pinned_qnames(policy, hostname).into_iter().any(covers)
+    } else {
+        covers(hostname)
+    }
+}
+
+/// The audit reason of a raw splice refused because it would pass, unread, a
+/// registry the package gate checks.
+const TCP_LIFTS_PACKAGE_GATE: &str = "tcp_lifts_package_gate";
+
+/// A CIDR allow that covers a registry's address, reached by a connection whose
+/// name no pin bound, cannot be compared, and is not refused.
+fn splices_past_the_package_gate(policy: &NetworkPolicy, hostname: &str, port: u16) -> bool {
+    let covers = |name: &str| policy.package_gate.claims_host(&format!("{name}:{port}"));
+    if hostname.parse::<IpAddr>().is_ok() {
+        covers(hostname) || live_pinned_qnames(policy, hostname).into_iter().any(covers)
     } else {
         covers(hostname)
     }
@@ -3502,6 +3645,10 @@ async fn raw_verdict_admits(
                 unchecked: None,
             })
         }
+        Verdict::Deny if decision.reason == TCP_LIFTS_PACKAGE_GATE => {
+            emit_policy_deny_connect(state, target, TCP_LIFTS_PACKAGE_GATE, actor);
+            Err(crate::blocked::BlockReason::PolicyDeny)
+        }
         Verdict::Deny => {
             emit_policy_deny_connect(state, target, "policy-deny", actor);
             Err(crate::blocked::BlockReason::PolicyDeny)
@@ -3874,6 +4021,7 @@ async fn handle_transparent_tls(
         // pin been live, and the trail should say that is what they lost.
         let reason = match decision.verdict {
             Verdict::Deny if decision.reason == TCP_LIFTS_REFUSED_CALL => TCP_LIFTS_REFUSED_CALL,
+            Verdict::Deny if decision.reason == TCP_LIFTS_PACKAGE_GATE => TCP_LIFTS_PACKAGE_GATE,
             Verdict::Deny => "policy-deny",
             _ => "egress-tcp-unpinned",
         };
@@ -4001,9 +4149,10 @@ async fn handle_transparent_tls(
         Transport::Upstream => {
             // Open a CONNECT tunnel through Lens Sandbox before handing the
             // pre-accepted TLS stream to the MITM pipeline, unless the proxy
-            // answers this host's token requests itself. No success audit
+            // answers or refuses this host's requests itself (see
+            // `ProxyState::opens_tunnel_on_demand`). No success audit
             // here — the MITM pipeline audits per request.
-            let mode = if deferred || state.intercept_for_token_answer(&target_host) {
+            let mode = if deferred || state.opens_tunnel_on_demand(&target_host) {
                 crate::mitm::UpstreamMode::TunnelOnDemand {
                     target: target_host.clone(),
                 }
@@ -4497,7 +4646,9 @@ pub(crate) fn emit_refused_https(
         BlockReason::AskDeclined
         | BlockReason::CredentialGate
         | BlockReason::PlaceholderOffHost { .. }
-        | BlockReason::PlaceholderNoGrant => return,
+        | BlockReason::PlaceholderNoGrant
+        | BlockReason::MaliciousPackage { .. }
+        | BlockReason::PackageListMissing { .. } => return,
     };
     let Some(request) = seen else {
         match reason {
@@ -5044,6 +5195,8 @@ pub(crate) mod tests {
     /// A `forward` route, end to end. Its own file: this one is long enough.
     #[path = "forward_tests.rs"]
     mod forward;
+    #[path = "package_gate_tests.rs"]
+    mod package_gate;
     #[path = "refused_call_tests.rs"]
     mod refused_call;
     #[path = "signed_door_tests.rs"]

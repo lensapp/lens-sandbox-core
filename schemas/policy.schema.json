@@ -59,6 +59,17 @@
         }
       ],
       "default": null
+    },
+    "packageGate": {
+      "description": "Optional package gate: refuse a package download that is on the\nknown-malicious package list the embedder supplies.",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PackageGatePolicy"
+        },
+        {
+          "type": "null"
+        }
+      ]
     }
   },
   "$defs": {
@@ -901,6 +912,60 @@
       "required": [
         "defaultVerdict",
         "defaultTransport"
+      ]
+    },
+    "PackageEcosystem": {
+      "type": "string",
+      "enum": [
+        "npm",
+        "pypi",
+        "crates"
+      ]
+    },
+    "PackageGatePolicy": {
+      "description": "The registries whose package downloads the proxy checks.\n\nThe proxy terminates TLS to every registry host here, and compares each\ndownload with the list the embedder sets through\n`ProxyState::set_package_blocklist`. Until a list is set, a download from\none of these registries is refused. Other requests to the registry, such as\nmetadata, pass unchecked. An `egress.tcp` rule for a registry host is a raw\nsplice, so the proxy cannot check what it carries.",
+      "type": "object",
+      "properties": {
+        "registries": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PackageRegistry"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PackageRegistry": {
+      "description": "One registry the package gate checks.",
+      "type": "object",
+      "properties": {
+        "ecosystem": {
+          "$ref": "#/$defs/PackageEcosystem"
+        },
+        "exclude": {
+          "description": "Package-name globs this registry does not check: internal packages\nwhose names a public package also uses.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "host": {
+          "description": "The host the registry serves downloads from, with `:port` when it is\nnot the default port of the scheme.",
+          "type": "string"
+        },
+        "pathPrefix": {
+          "description": "The path under which the registry uses the standard layout of its\necosystem, such as `/artifactory/api/npm/npm-remote`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "host",
+        "ecosystem"
       ]
     },
     "Refusal": {
