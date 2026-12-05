@@ -3,14 +3,14 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::policy_schema::{Credential, LlmPolicy, NetworkPolicy};
+use crate::policy_schema::{Credential, LlmPolicy, NetworkPolicy, PackageGatePolicy};
 
 /// The protocol date this sandbox binary was built against (YYYY-MM-DD, zero-padded).
 /// Must be >= SANDBOX_MIN_PROTOCOL_DATE in packages/lens-sandbox/src/infra/sandbox-provisioner/types.ts.
 /// Bump to today's date in the same commit as any change to `policy_schema.rs`
 /// or the wire types in this file — an older sandbox must not accept a policy it
 /// cannot enforce.
-pub const SANDBOX_PROTOCOL_DATE: &str = "2026-12-01";
+pub const SANDBOX_PROTOCOL_DATE: &str = "2026-12-05";
 
 /// A file to write before executing a command.
 ///
@@ -410,6 +410,16 @@ pub struct CredentialDecision {
     pub decision: CredentialDecisionKind,
 }
 
+/// Host-to-guest frame that replaces the package gate's list of known-malicious
+/// packages: `{"type":"package_blocklist","listB64":…}`, the list in the wire
+/// format of [`crate::package_gate`], base64-encoded. The list stays until the
+/// next such frame, through policy changes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type", rename = "package_blocklist", rename_all = "camelCase")]
+pub struct PackageBlocklistFrame {
+    pub list_b64: String,
+}
+
 /// Host-to-guest frame that installs a policy: `{"type":"policy", …}`.
 ///
 /// Every section is optional, and the receiver replaces each section a frame
@@ -444,6 +454,8 @@ pub struct PolicyFrame {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm: Option<LlmSection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_gate: Option<PackageGateSection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files: Option<Vec<TempFile>>,
     /// Echoed in the [`PolicyFilesReport`] that answers a frame with `files`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -465,6 +477,7 @@ impl std::fmt::Debug for PolicyFrame {
             .field("credentials", &self.credentials)
             .field("env", &self.env.as_ref().map(EnvNames))
             .field("llm", &self.llm)
+            .field("package_gate", &self.package_gate)
             .field("files", &self.files)
             .field("files_id", &self.files_id)
             .finish()
@@ -594,6 +607,35 @@ impl<'de> Deserialize<'de> for LlmSection {
 }
 
 impl std::fmt::Debug for LlmSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Section::Typed(policy) => policy.fmt(f),
+            Section::Received(raw) => raw.fmt(f),
+        }
+    }
+}
+
+/// The `packageGate` section of a [`PolicyFrame`].
+///
+/// The receiver reads it loosely: a gate the proxy cannot enforce fails the
+/// policy closed rather than the frame.
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct PackageGateSection(pub(crate) Section<PackageGatePolicy, serde_json::Value>);
+
+impl From<PackageGatePolicy> for PackageGateSection {
+    fn from(policy: PackageGatePolicy) -> Self {
+        Self(Section::Typed(policy))
+    }
+}
+
+impl<'de> Deserialize<'de> for PackageGateSection {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde_json::Value::deserialize(deserializer).map(|raw| Self(Section::Received(raw)))
+    }
+}
+
+impl std::fmt::Debug for PackageGateSection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {
             Section::Typed(policy) => policy.fmt(f),

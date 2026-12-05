@@ -1265,8 +1265,20 @@ impl RequestFacts<'_, '_> {
     where
         C: AsyncWrite + Unpin,
     {
+        self.refuse_with(tls_client, "refused_call", block).await
+    }
+
+    async fn refuse_with<C>(
+        &self,
+        tls_client: &mut C,
+        flag: &'static str,
+        block: crate::blocked::BlockReason,
+    ) -> Box<dyn std::error::Error + Send + Sync>
+    where
+        C: AsyncWrite + Unpin,
+    {
         let code = block.code();
-        self.record("refused_call", block.audit_metadata(), 403);
+        self.record(flag, block.audit_metadata(), 403);
         tls_client
             .write_all(&crate::blocked::response(
                 self.ctx.state.block_label(),
@@ -1615,6 +1627,15 @@ where
                 .deny(&mut tls_client, "refused_call_unread", &reason)
                 .await);
         }
+    }
+
+    if let Some(block) = ctx
+        .state
+        .package_gate_refusal(ctx.match_host, method, raw_no_query)
+    {
+        return Err(facts
+            .refuse_with(&mut tls_client, "package_gate", block)
+            .await);
     }
 
     // Enforce HTTP rules. A body-reading rule needs the body, which is still on
@@ -7424,5 +7445,110 @@ mod tests {
             "expected a policy refusal, got: {err}"
         );
         client.abort();
+    }
+
+    fn gate_npm_on_harness_host(state: &crate::proxy::ProxyState) {
+        use crate::policy_schema::{PackageEcosystem, PackageGatePolicy, PackageRegistry};
+        let gate = crate::package_gate::PackageGate::from_policy(&PackageGatePolicy {
+            registries: vec![PackageRegistry {
+                host: "test.example.com".to_string(),
+                ecosystem: PackageEcosystem::Npm,
+                path_prefix: None,
+                exclude: Vec::new(),
+            }],
+        })
+        .unwrap();
+        crate::proxy::apply_network_policy(
+            state,
+            crate::proxy::NetworkPolicy {
+                package_gate: Arc::new(gate),
+                ..Default::default()
+            },
+        );
+    }
+
+    async fn run_package_download(
+        blocklist: Option<crate::package_gate::PackageBlocklist>,
+        path: &str,
+    ) -> (String, String, Vec<serde_json::Value>) {
+        let (state, audit_rx) = crate::proxy::tests::test_state();
+        gate_npm_on_harness_host(&state);
+        if let Some(list) = blocklist {
+            state.set_package_blocklist(Arc::new(list));
+        }
+        let request = format!("GET {path} HTTP/1.1\r\nHost: test.example.com\r\n\r\n");
+        run_mitm_harness_in(
+            state,
+            audit_rx,
+            "test.example.com",
+            HarnessPolicy::default(),
+            request.into_bytes(),
+            true,
+        )
+        .await
+    }
+
+    fn evil_npm_list() -> crate::package_gate::PackageBlocklist {
+        use crate::policy_schema::PackageEcosystem;
+        crate::package_gate::PackageBlocklist::from_keys(
+            vec![crate::package_gate::package_key(
+                PackageEcosystem::Npm,
+                "evil-pkg",
+                None,
+            )],
+            Vec::new(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_malicious_package_download_is_refused_and_audited() {
+        let (_, client_response, events) =
+            run_package_download(Some(evil_npm_list()), "/evil-pkg/-/evil-pkg-1.0.0.tgz").await;
+        let (status, reason, line) = crate::blocked::tests::parse(&client_response);
+        assert_eq!(status, "HTTP/1.1 403 Forbidden by sandbox policy");
+        assert_eq!(reason, Some("malicious-package"));
+        assert!(
+            line.contains("npm package evil-pkg 1.0.0 is on the known-malicious package list."),
+            "{line}"
+        );
+        let refused = events
+            .iter()
+            .find(|e| e["type"] == "audit_event" && e["result"] == "failure")
+            .unwrap_or_else(|| panic!("no refusal audited: {events:?}"));
+        assert_eq!(refused["metadata"]["reason"], "malicious-package");
+        assert_eq!(refused["metadata"]["ecosystem"], "npm");
+        assert_eq!(refused["metadata"]["package"], "evil-pkg");
+        assert_eq!(refused["metadata"]["version"], "1.0.0");
+    }
+
+    #[tokio::test]
+    async fn a_clean_package_download_is_forwarded() {
+        let (upstream_headers, client_response, _) =
+            run_package_download(Some(evil_npm_list()), "/left-pad/-/left-pad-1.3.0.tgz").await;
+        assert!(
+            upstream_headers.starts_with("GET /left-pad/-/left-pad-1.3.0.tgz HTTP/1.1"),
+            "{upstream_headers}"
+        );
+        assert!(
+            client_response.starts_with("HTTP/1.1 200 OK"),
+            "{client_response}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_gated_download_before_any_list_is_refused() {
+        let (_, client_response, _) =
+            run_package_download(None, "/left-pad/-/left-pad-1.3.0.tgz").await;
+        let (_, reason, _) = crate::blocked::tests::parse(&client_response);
+        assert_eq!(reason, Some("package-list-missing"));
+    }
+
+    #[tokio::test]
+    async fn package_metadata_is_forwarded_before_any_list() {
+        let (upstream_headers, _, _) = run_package_download(None, "/evil-pkg").await;
+        assert!(
+            upstream_headers.starts_with("GET /evil-pkg HTTP/1.1"),
+            "{upstream_headers}"
+        );
     }
 }

@@ -310,6 +310,13 @@ async fn connect_and_run(
                             tracing::warn!("credential_decision received without proxy state");
                         }
                     }
+                    "package_blocklist" => {
+                        if let Some(state) = proxy_state {
+                            handle_package_blocklist(state, &text);
+                        } else {
+                            tracing::warn!("package_blocklist received without proxy state");
+                        }
+                    }
                     _ => {
                         *last_activity.lock().await = Instant::now();
                         session.dispatch(&text, &tx).await;
@@ -519,6 +526,28 @@ fn handle_credential_decision(state: &Arc<ProxyState>, raw_text: &str) {
             id = %parsed.id,
             "credential_decision had no matching pending entry"
         );
+    }
+}
+
+/// A list the proxy cannot read leaves the previous one in place.
+fn handle_package_blocklist(state: &ProxyState, raw_text: &str) {
+    use base64::Engine;
+    let list = serde_json::from_str::<crate::protocol::PackageBlocklistFrame>(raw_text)
+        .map_err(|e| e.to_string())
+        .and_then(|frame| {
+            base64::engine::general_purpose::STANDARD
+                .decode(frame.list_b64)
+                .map_err(|e| e.to_string())
+        })
+        .and_then(|bytes| crate::package_gate::PackageBlocklist::from_bytes(&bytes));
+    match list {
+        Ok(list) => {
+            tracing::info!(entries = list.len(), "package blocklist updated");
+            state.set_package_blocklist(Arc::new(list));
+        }
+        Err(e) => {
+            tracing::error!("package_blocklist frame refused, keeping the previous list: {e}")
+        }
     }
 }
 
@@ -957,6 +986,22 @@ fn llm_routing(
     }
 }
 
+fn package_gate(
+    section: Option<&crate::protocol::PackageGateSection>,
+) -> Result<crate::package_gate::PackageGate, String> {
+    let policy = match section.map(|section| &section.0) {
+        None => return Ok(crate::package_gate::PackageGate::default()),
+        Some(crate::protocol::Section::Received(value)) if value.is_null() => {
+            return Ok(crate::package_gate::PackageGate::default());
+        }
+        Some(crate::protocol::Section::Received(value)) => {
+            serde_json::from_value(value.clone()).map_err(|e| format!("packageGate: {e}"))?
+        }
+        Some(crate::protocol::Section::Typed(policy)) => policy.clone(),
+    };
+    crate::package_gate::PackageGate::from_policy(&policy)
+}
+
 fn parse_llm_routing(value: &serde_json::Value) -> Result<crate::llm::LlmRouting, String> {
     if value.is_null() {
         return Ok(crate::llm::LlmRouting::default());
@@ -1306,17 +1351,21 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
     // An llm block the proxy cannot enforce fails the whole policy closed. A
     // route it ignored instead would let the sandbox reach the API the policy
     // meant to redirect, carrying the credential the policy meant to withhold.
-    let llm = match llm_routing(msg.llm.as_ref()) {
-        Ok(llm) => Some(Arc::new(llm)),
-        Err(e) => {
-            tracing::error!("invalid llm policy: {e}; clearing routes and forcing deny");
-            None
+    // A gate the proxy cannot enforce fails the policy closed, as an llm block
+    // does: a gate it ignored would let every download through unchecked.
+    let enforceable = llm_routing(msg.llm.as_ref())
+        .map_err(|e| format!("invalid llm policy: {e}"))
+        .and_then(|llm| {
+            package_gate(msg.package_gate.as_ref())
+                .map(|gate| (Arc::new(llm), Arc::new(gate)))
+                .map_err(|e| format!("invalid package gate: {e}"))
+        });
+    match (enforceable, network) {
+        (Err(e), _) => {
+            tracing::error!("{e}; clearing routes and forcing deny");
+            force_deny();
         }
-    };
-
-    match (llm, network) {
-        (None, _) => force_deny(),
-        (Some(llm), Some(network)) => {
+        (Ok((llm, package_gate)), Some(network)) => {
             match parse_egress_tables(&network) {
                 Ok(Some(EgressTables {
                     http: parsed_routes,
@@ -1398,6 +1447,7 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
                             tcp_egress: tcp_egress_rules,
                             udp_egress: udp_egress_rules,
                             llm,
+                            package_gate,
                             ..Default::default()
                         },
                     );
@@ -1416,7 +1466,7 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
                 }
             }
         }
-        (Some(llm), None) => {
+        (Ok((llm, package_gate)), None) => {
             // No network field means no domain restrictions — reset to allow-all via Lens Sandbox.
             tracing::info!("network policy absent; resetting to allow-all via lens");
             crate::proxy::apply_network_policy(
@@ -1425,6 +1475,7 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
                     default_verdict: crate::routing::Verdict::Allow,
                     default_transport: crate::routing::Transport::Upstream,
                     llm,
+                    package_gate,
                     ..Default::default()
                 },
             );
@@ -1945,6 +1996,37 @@ mod tests {
             state.policy.read().unwrap().default_verdict,
             crate::routing::Verdict::Deny
         );
+    }
+
+    #[tokio::test]
+    async fn a_package_gate_the_proxy_cannot_enforce_fails_the_policy_closed() {
+        let state = test_host_state();
+        let frame = serde_json::json!({
+            "type": "policy",
+            "network": {"egress": {"http": []}, "defaultVerdict": "allow", "defaultTransport": "direct"},
+            "packageGate": {"registries": [{"host": "registry.npmjs.org", "ecosystem": "cobol"}]}
+        });
+        apply_policy_frame(&frame.to_string(), &state)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.policy.read().unwrap().default_verdict,
+            crate::routing::Verdict::Deny
+        );
+    }
+
+    #[tokio::test]
+    async fn a_package_gate_in_the_frame_gates_its_registries() {
+        let state = test_host_state();
+        let frame = serde_json::json!({
+            "type": "policy",
+            "packageGate": {"registries": [{"host": "registry.npmjs.org", "ecosystem": "npm"}]}
+        });
+        apply_policy_frame(&frame.to_string(), &state)
+            .await
+            .unwrap();
+        assert!(state.intercept_for_package_gate("registry.npmjs.org:443"));
+        assert!(!state.intercept_for_package_gate("example.com:443"));
     }
 
     #[tokio::test]
@@ -5857,6 +5939,61 @@ mod tests {
             &state,
             r#"{"type":"request_decision","id":"no-such","decision":"allow_always"}"#,
         );
+    }
+
+    #[test]
+    fn a_package_blocklist_frame_replaces_the_list_and_a_broken_one_keeps_it() {
+        use crate::policy_schema::PackageEcosystem;
+        use base64::Engine;
+        let (state, _rx) = crate::proxy::tests::test_state();
+        let frame = |bytes: &[u8]| {
+            serde_json::to_string(&crate::protocol::PackageBlocklistFrame {
+                list_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+            })
+            .unwrap()
+        };
+        let list = crate::package_gate::PackageBlocklist::from_keys(
+            vec![crate::package_gate::package_key(
+                PackageEcosystem::Npm,
+                "evil-pkg",
+                None,
+            )],
+            Vec::new(),
+        );
+        crate::proxy::apply_network_policy(
+            &state,
+            crate::proxy::NetworkPolicy {
+                package_gate: Arc::new(
+                    crate::package_gate::PackageGate::from_policy(
+                        &crate::policy_schema::PackageGatePolicy {
+                            registries: vec![crate::policy_schema::PackageRegistry {
+                                host: "registry.npmjs.org".to_string(),
+                                ecosystem: PackageEcosystem::Npm,
+                                path_prefix: None,
+                                exclude: Vec::new(),
+                            }],
+                        },
+                    )
+                    .unwrap(),
+                ),
+                ..Default::default()
+            },
+        );
+        let refusal = |state: &ProxyState| {
+            state
+                .package_gate_refusal(
+                    "registry.npmjs.org:443",
+                    "GET",
+                    "/evil-pkg/-/evil-pkg-1.0.0.tgz",
+                )
+                .map(|block| block.code())
+        };
+
+        handle_package_blocklist(&state, &frame(&list.to_bytes()));
+        assert_eq!(refusal(&state), Some("malicious-package"));
+
+        handle_package_blocklist(&state, &frame(b"broken"));
+        assert_eq!(refusal(&state), Some("malicious-package"));
     }
 
     #[tokio::test]

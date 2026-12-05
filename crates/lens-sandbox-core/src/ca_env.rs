@@ -18,14 +18,16 @@ pub fn apply_ca_env_at(cmd: &mut Command, bundle: &Path) {
         .env("REQUESTS_CA_BUNDLE", bundle)
         .env("NODE_EXTRA_CA_CERTS", bundle)
         .env("CURL_CA_BUNDLE", bundle)
-        .env("GIT_SSL_CAINFO", bundle);
+        .env("GIT_SSL_CAINFO", bundle)
+        .env("CARGO_HTTP_CAINFO", bundle)
+        .env("PIP_CERT", bundle);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const PRINT_CA_ENV_CMD: &str = "printf '%s|%s|%s|%s|%s' \"$SSL_CERT_FILE\" \"$REQUESTS_CA_BUNDLE\" \"$NODE_EXTRA_CA_CERTS\" \"$CURL_CA_BUNDLE\" \"$GIT_SSL_CAINFO\"";
+    const PRINT_CA_ENV_CMD: &str = "printf '%s|%s|%s|%s|%s|%s|%s' \"$SSL_CERT_FILE\" \"$REQUESTS_CA_BUNDLE\" \"$NODE_EXTRA_CA_CERTS\" \"$CURL_CA_BUNDLE\" \"$GIT_SSL_CAINFO\" \"$CARGO_HTTP_CAINFO\" \"$PIP_CERT\"";
 
     #[tokio::test]
     async fn apply_ca_env_sets_expected_vars() {
@@ -38,7 +40,7 @@ mod tests {
         assert!(output.status.success());
 
         let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
-        let expected = format!("{0}|{0}|{0}|{0}|{0}", CA_BUNDLE);
+        let expected = format!("{0}|{0}|{0}|{0}|{0}|{0}|{0}", CA_BUNDLE);
         assert_eq!(stdout, expected);
     }
 
@@ -51,14 +53,16 @@ mod tests {
             .env("REQUESTS_CA_BUNDLE", "/tmp/wrong-requests.pem")
             .env("NODE_EXTRA_CA_CERTS", "/tmp/wrong-node.pem")
             .env("CURL_CA_BUNDLE", "/tmp/wrong-curl.pem")
-            .env("GIT_SSL_CAINFO", "/tmp/wrong-git.pem");
+            .env("GIT_SSL_CAINFO", "/tmp/wrong-git.pem")
+            .env("CARGO_HTTP_CAINFO", "/tmp/wrong-cargo.pem")
+            .env("PIP_CERT", "/tmp/wrong-pip.pem");
         apply_ca_env(&mut cmd);
 
         let output = cmd.output().await.expect("command should run");
         assert!(output.status.success());
 
         let stdout = String::from_utf8(output.stdout).expect("stdout should be valid UTF-8");
-        let expected = format!("{0}|{0}|{0}|{0}|{0}", CA_BUNDLE);
+        let expected = format!("{0}|{0}|{0}|{0}|{0}|{0}|{0}", CA_BUNDLE);
         assert_eq!(stdout, expected);
     }
 }
