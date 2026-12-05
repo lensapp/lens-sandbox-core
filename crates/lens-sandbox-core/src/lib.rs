@@ -65,6 +65,8 @@ pub mod mount_points;
 #[cfg(feature = "proxy")]
 pub mod network;
 pub(crate) mod output_credit;
+#[cfg(feature = "proxy")]
+pub mod package_gate;
 pub mod peer_process;
 #[cfg(feature = "proxy")]
 pub(crate) mod placeholder_guard;

@@ -55,7 +55,8 @@ pub enum Decision {
 /// It decides what the policy says of the request. What acts on the
 /// connection is not part of it: credentials (their injection, their
 /// placeholders and the requests they re-sign), `llm` routing, `egress.tcp`
-/// claims, and the floor a destination address must clear when it is dialled.
+/// claims, the package gate (its list is pushed data, not policy), and the
+/// floor a destination address must clear when it is dialled.
 pub fn decide(policy: &NetworkPolicy, request: &Request<'_>) -> Decision {
     let deny = |reason: &str| Decision::Deny {
         reason: reason.to_string(),
@@ -123,11 +124,11 @@ pub fn decide(policy: &NetworkPolicy, request: &Request<'_>) -> Decision {
 }
 
 /// Why the plain HTTP door refuses an upgrade on a request it judges.
-pub(crate) const PLAIN_UPGRADE_REASON: &str =
-    "connection upgrade is not allowed on a route that carries HTTP rules or refused calls";
+pub(crate) const PLAIN_UPGRADE_REASON: &str = "connection upgrade is not allowed on a route that carries HTTP rules, refused calls or the package gate";
 
 /// Whether the plain HTTP door judges each request to `destination` on its own:
-/// the route carries HTTP rules, or a refused call covers the destination.
+/// the route carries HTTP rules, a refused call covers the destination, or the
+/// package gate checks it.
 pub(crate) fn judged_per_request(
     policy: &NetworkPolicy,
     rules: &[HttpRule],
@@ -135,6 +136,7 @@ pub(crate) fn judged_per_request(
 ) -> bool {
     !rules.is_empty()
         || crate::refused_call::covers_destination(&policy.routes, destination, Some(Scheme::Http))
+        || policy.package_gate.claims_host(destination)
 }
 
 /// The parts of a request head the HTTP rules read.

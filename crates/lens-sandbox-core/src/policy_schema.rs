@@ -49,6 +49,65 @@ pub struct PolicyDocument {
     /// API to a different backend, and translate the wire format on the way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm: Option<LlmPolicy>,
+
+    /// Optional package gate: refuse a package download that is on the
+    /// known-malicious package list the embedder supplies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_gate: Option<PackageGatePolicy>,
+}
+
+/// The registries whose package downloads the proxy checks.
+///
+/// The proxy terminates TLS to every registry host here, and compares each
+/// download with the list the embedder sets through
+/// `ProxyState::set_package_blocklist`. Until a list is set, a download from
+/// one of these registries is refused. Other requests to the registry, such as
+/// metadata, pass unchecked. An `egress.tcp` rule for a registry host is a raw
+/// splice, so the proxy cannot check what it carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageGatePolicy {
+    #[serde(default)]
+    pub registries: Vec<PackageRegistry>,
+}
+
+/// One registry the package gate checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageRegistry {
+    /// The host the registry serves downloads from, with `:port` when it is
+    /// not the default port of the scheme.
+    pub host: String,
+
+    pub ecosystem: PackageEcosystem,
+
+    /// The path under which the registry uses the standard layout of its
+    /// ecosystem, such as `/artifactory/api/npm/npm-remote`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+
+    /// Package-name globs this registry does not check: internal packages
+    /// whose names a public package also uses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum PackageEcosystem {
+    Npm,
+    Pypi,
+    Crates,
+}
+
+impl PackageEcosystem {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Npm => "npm",
+            Self::Pypi => "pypi",
+            Self::Crates => "crates",
+        }
+    }
 }
 
 /// Where LLM requests go, and what they are translated into.

@@ -59,6 +59,16 @@ pub(crate) enum BlockReason {
         note: Option<String>,
         unchecked: Option<crate::refused_call::CouldNotCheck>,
     },
+    /// The request downloads a package on the known-malicious package list.
+    MaliciousPackage {
+        download: crate::package_gate::PackageDownload,
+        note: String,
+    },
+    /// The request downloads a package the gate checks, and no list is set yet.
+    PackageListMissing {
+        download: crate::package_gate::PackageDownload,
+        note: String,
+    },
 }
 
 impl BlockReason {
@@ -75,6 +85,8 @@ impl BlockReason {
             Self::PlaceholderNoGrant => "placeholder-no-grant",
             Self::InstanceMetadata => "instance-metadata",
             Self::RefusedCall { .. } => "refused-call",
+            Self::MaliciousPackage { .. } => "malicious-package",
+            Self::PackageListMissing { .. } => "package-list-missing",
         }
     }
 
@@ -113,6 +125,14 @@ impl BlockReason {
                 unchecked: Some(unchecked),
                 ..
             } => serde_json::json!({ "reason": self.code(), "unchecked": unchecked.code() }),
+            Self::MaliciousPackage { download, .. } | Self::PackageListMissing { download, .. } => {
+                serde_json::json!({
+                    "reason": self.code(),
+                    "ecosystem": download.ecosystem.as_str(),
+                    "package": download.name,
+                    "version": download.version,
+                })
+            }
             _ => serde_json::json!({ "reason": self.code() }),
         }
     }
@@ -124,6 +144,22 @@ impl BlockReason {
             Self::RefusedCall { unchecked, .. } => unchecked.map(|reason| reason.words()),
             _ => None,
         }
+    }
+
+    pub(crate) fn malicious_package(download: crate::package_gate::PackageDownload) -> Self {
+        let note = format!(
+            "{} is on the known-malicious package list",
+            package_words(&download)
+        );
+        Self::MaliciousPackage { download, note }
+    }
+
+    pub(crate) fn package_list_missing(download: crate::package_gate::PackageDownload) -> Self {
+        let note = format!(
+            "{} cannot be checked yet: the known-malicious package list is not loaded",
+            package_words(&download)
+        );
+        Self::PackageListMissing { download, note }
     }
 
     /// The refusal of a request that carries the placeholder of `credential`
@@ -147,7 +183,10 @@ impl BlockReason {
     /// The clause the body adds after the reason, if any.
     fn note(&self) -> Option<&str> {
         match self {
-            Self::ConnectorElsewhere { note } | Self::PlaceholderOffHost { note } => Some(note),
+            Self::ConnectorElsewhere { note }
+            | Self::PlaceholderOffHost { note }
+            | Self::MaliciousPackage { note, .. }
+            | Self::PackageListMissing { note, .. } => Some(note),
             Self::RefusedCall { note, .. } => note.as_deref(),
             Self::PlaceholderNoGrant => {
                 Some("The placeholder it carries matches no current grant: the grant is gone")
@@ -418,6 +457,15 @@ fn redact_placeholders(path: &str) -> String {
 /// Longest credential id or host a note names, so the note stays within
 /// [`MAX_NOTE_BYTES`] whatever the policy or the client sent.
 const MAX_NOTE_WORD_BYTES: usize = 64;
+
+fn package_words(download: &crate::package_gate::PackageDownload) -> String {
+    format!(
+        "{} package {} {}",
+        download.ecosystem.as_str(),
+        printable_word(&download.name),
+        printable_word(&download.version)
+    )
+}
 
 /// One word for a note: visible ASCII, a final full stop dropped, at most
 /// [`MAX_NOTE_WORD_BYTES`].
