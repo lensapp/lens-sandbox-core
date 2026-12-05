@@ -52,14 +52,20 @@ async fn gated_proxy(
         origin: origin.local_addr().unwrap(),
     });
     apply_network_policy(&state, policy);
-    state.set_package_blocklist(Arc::new(crate::package_gate::PackageBlocklist::from_keys(
-        vec![crate::package_gate::package_key(
-            crate::policy_schema::PackageEcosystem::Npm,
-            "evil-pkg",
-            None,
-        )],
-        Vec::new(),
-    )));
+    state.set_package_blocklist(
+        crate::package_gate::VersionedBlocklist::new(
+            "v1".to_string(),
+            crate::package_gate::PackageBlocklist::from_keys(
+                vec![crate::package_gate::package_key(
+                    crate::policy_schema::PackageEcosystem::Npm,
+                    "evil-pkg",
+                    None,
+                )],
+                Vec::new(),
+            ),
+        )
+        .unwrap(),
+    );
     let served = tokio::spawn(async move {
         let (mut stream, _) = origin.accept().await.unwrap();
         let mut head = Vec::new();

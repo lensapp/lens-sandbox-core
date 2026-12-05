@@ -7474,7 +7474,9 @@ mod tests {
         let (state, audit_rx) = crate::proxy::tests::test_state();
         gate_npm_on_harness_host(&state);
         if let Some(list) = blocklist {
-            state.set_package_blocklist(Arc::new(list));
+            state.set_package_blocklist(
+                crate::package_gate::VersionedBlocklist::new("v1".to_string(), list).unwrap(),
+            );
         }
         let request = format!("GET {path} HTTP/1.1\r\nHost: test.example.com\r\n\r\n");
         run_mitm_harness_in(

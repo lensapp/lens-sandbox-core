@@ -268,7 +268,7 @@ pub struct ProxyState {
     pub credential_injections: RwLock<HashMap<String, Vec<CredentialInjection>>>,
     /// The known-malicious packages the package gate refuses; `None` until the
     /// embedder sets a list, and until then every gated download is refused.
-    package_blocklist: RwLock<Option<Arc<crate::package_gate::PackageBlocklist>>>,
+    package_blocklist: RwLock<Option<Arc<crate::package_gate::VersionedBlocklist>>>,
     /// Ephemeral CA for MITM TLS interception — lazily initialized on first
     /// policy with credentials or HTTP rules.
     pub ephemeral_ca: std::sync::OnceLock<Arc<crate::ca::EphemeralCa>>,
@@ -460,8 +460,63 @@ impl ProxyState {
     }
 
     /// Replace the list of known-malicious packages the package gate refuses.
-    pub fn set_package_blocklist(&self, list: Arc<crate::package_gate::PackageBlocklist>) {
-        *self.package_blocklist.write().unwrap() = Some(list);
+    /// An embedder that ships a list sets it before the client connects.
+    pub fn set_package_blocklist(&self, list: crate::package_gate::VersionedBlocklist) {
+        *self.package_blocklist.write().unwrap() = Some(Arc::new(list));
+    }
+
+    pub fn package_blocklist_version(&self) -> Option<String> {
+        self.package_blocklist
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|held| held.version().to_string())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_package_blocklist(
+        &self,
+    ) -> Option<Arc<crate::package_gate::VersionedBlocklist>> {
+        self.package_blocklist.read().unwrap().clone()
+    }
+
+    /// Change the held list of version `base` into `version`. Another held
+    /// version, none, or a `version` that is not a list version keeps what is
+    /// held and is returned. The new list is built outside the lock, so
+    /// downloads are not held up while it is.
+    pub(crate) fn change_package_blocklist(
+        &self,
+        base: &str,
+        version: String,
+        add: &crate::package_gate::PackageBlocklist,
+        remove: &crate::package_gate::PackageBlocklist,
+    ) -> Result<(), Option<String>> {
+        let current = self.package_blocklist.read().unwrap().clone();
+        let current = match current {
+            Some(current) if current.version() == base => current,
+            other => return Err(other.map(|current| current.version().to_string())),
+        };
+        let changed = crate::package_gate::VersionedBlocklist::new(
+            version,
+            current.list().changed_by(add, remove),
+        )
+        .map_err(|e| {
+            tracing::error!("package_blocklist_delta refused: {e}");
+            Some(current.version().to_string())
+        })?;
+        let mut held = self.package_blocklist.write().unwrap();
+        match held.as_ref() {
+            Some(still) if Arc::ptr_eq(still, &current) => {
+                tracing::info!(
+                    version = changed.version(),
+                    entries = changed.list().len(),
+                    "package blocklist changed"
+                );
+                *held = Some(Arc::new(changed));
+                Ok(())
+            }
+            other => Err(other.map(|replaced| replaced.version().to_string())),
+        }
     }
 
     /// The refusal of `method` to `target` on `target_host` when it downloads
@@ -476,7 +531,7 @@ impl ProxyState {
         let download = gate.download(target_host, method, target)?;
         match self.package_blocklist.read().unwrap().as_deref() {
             None => Some(crate::blocked::BlockReason::package_list_missing(download)),
-            Some(list) if list.blocks(&download) => {
+            Some(held) if held.list().blocks(&download) => {
                 Some(crate::blocked::BlockReason::malicious_package(download))
             }
             Some(_) => None,
