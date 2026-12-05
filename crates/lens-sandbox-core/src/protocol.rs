@@ -411,14 +411,50 @@ pub struct CredentialDecision {
 }
 
 /// Host-to-guest frame that replaces the package gate's list of known-malicious
-/// packages: `{"type":"package_blocklist","listB64":…}`, the list in the wire
-/// format of [`crate::package_gate`], base64-encoded. The list stays until the
-/// next such frame, through policy changes.
+/// packages: `{"type":"package_blocklist","version":…,"listB64":…}`, the list
+/// in the wire format of [`crate::package_gate`], base64-encoded. The list stays
+/// until the next list or delta, through policy changes and reconnects. The
+/// sandbox reports the version it holds in the [`PACKAGE_BLOCKLIST_VERSION_HEADER`]
+/// of each connect. The `version` is 1 to 64 characters of
+/// `A-Z a-z 0-9 - . _ ~`, and not `none`; a frame with another version is
+/// refused and the held list stays.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "type", rename = "package_blocklist", rename_all = "camelCase")]
 pub struct PackageBlocklistFrame {
+    pub version: String,
     pub list_b64: String,
 }
+
+/// Host-to-guest frame that changes the list of version `base` into version
+/// `version`: the keys of `removeB64` go, the keys of `addB64` come, both in the
+/// list wire format. A sandbox that holds another version keeps its list and
+/// answers with a [`PackageBlocklistStale`]. `version` follows the rule of
+/// [`PackageBlocklistFrame`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(
+    tag = "type",
+    rename = "package_blocklist_delta",
+    rename_all = "camelCase"
+)]
+pub struct PackageBlocklistDeltaFrame {
+    pub base: String,
+    pub version: String,
+    pub add_b64: String,
+    pub remove_b64: String,
+}
+
+/// Guest-to-host frame that refuses a delta and names the version the sandbox
+/// holds, `null` for none, so the host sends the full list.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "type", rename = "package_blocklist_stale")]
+pub struct PackageBlocklistStale {
+    pub version: Option<String>,
+}
+
+/// The connect header that names the list version the sandbox holds, or
+/// [`NO_PACKAGE_BLOCKLIST`].
+pub const PACKAGE_BLOCKLIST_VERSION_HEADER: &str = "X-Package-Blocklist-Version";
+pub const NO_PACKAGE_BLOCKLIST: &str = "none";
 
 /// Host-to-guest frame that installs a policy: `{"type":"policy", …}`.
 ///

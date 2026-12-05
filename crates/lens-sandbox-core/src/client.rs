@@ -184,6 +184,10 @@ async fn connect_and_run(
         }
     };
     request.headers_mut().insert("Authorization", auth_value);
+    request.headers_mut().insert(
+        crate::protocol::PACKAGE_BLOCKLIST_VERSION_HEADER,
+        held_blocklist_version(proxy_state),
+    );
 
     // Open the byte transport. For ws:// / wss:// this is a DNS-resolved,
     // SO_MARK'd TCP socket (same iptables-bypass dance as before the seam
@@ -315,6 +319,13 @@ async fn connect_and_run(
                             handle_package_blocklist(state, &text);
                         } else {
                             tracing::warn!("package_blocklist received without proxy state");
+                        }
+                    }
+                    "package_blocklist_delta" => {
+                        if let Some(state) = proxy_state {
+                            handle_package_blocklist_delta(state, &text, &tx);
+                        } else {
+                            tracing::warn!("package_blocklist_delta received without proxy state");
                         }
                     }
                     _ => {
@@ -529,25 +540,84 @@ fn handle_credential_decision(state: &Arc<ProxyState>, raw_text: &str) {
     }
 }
 
+/// The version a sandbox reports on connect, or none.
+fn held_blocklist_version(proxy_state: &Option<Arc<ProxyState>>) -> HeaderValue {
+    proxy_state
+        .as_ref()
+        .and_then(|state| state.package_blocklist_version())
+        .and_then(|version| HeaderValue::from_str(&version).ok())
+        .unwrap_or(HeaderValue::from_static(
+            crate::protocol::NO_PACKAGE_BLOCKLIST,
+        ))
+}
+
+fn decode_blocklist(list_b64: &str) -> Result<crate::package_gate::PackageBlocklist, String> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(list_b64)
+        .map_err(|e| e.to_string())?;
+    crate::package_gate::PackageBlocklist::from_bytes(&bytes)
+}
+
 /// A list the proxy cannot read leaves the previous one in place.
 fn handle_package_blocklist(state: &ProxyState, raw_text: &str) {
-    use base64::Engine;
     let list = serde_json::from_str::<crate::protocol::PackageBlocklistFrame>(raw_text)
         .map_err(|e| e.to_string())
         .and_then(|frame| {
-            base64::engine::general_purpose::STANDARD
-                .decode(frame.list_b64)
-                .map_err(|e| e.to_string())
-        })
-        .and_then(|bytes| crate::package_gate::PackageBlocklist::from_bytes(&bytes));
+            let list = decode_blocklist(&frame.list_b64)?;
+            crate::package_gate::VersionedBlocklist::new(frame.version, list)
+        });
     match list {
-        Ok(list) => {
-            tracing::info!(entries = list.len(), "package blocklist updated");
-            state.set_package_blocklist(Arc::new(list));
+        Ok(held) => {
+            tracing::info!(version = %held.version(), entries = held.list().len(), "package blocklist updated");
+            state.set_package_blocklist(held);
         }
         Err(e) => {
             tracing::error!("package_blocklist frame refused, keeping the previous list: {e}")
         }
+    }
+}
+
+/// A delta that does not apply to the held list leaves it in place and asks
+/// the host for the full list.
+fn handle_package_blocklist_delta(
+    state: &ProxyState,
+    raw_text: &str,
+    tx: &mpsc::UnboundedSender<String>,
+) {
+    let delta = serde_json::from_str::<crate::protocol::PackageBlocklistDeltaFrame>(raw_text)
+        .map_err(|e| e.to_string())
+        .and_then(|frame| {
+            let add = decode_blocklist(&frame.add_b64)?;
+            let remove = decode_blocklist(&frame.remove_b64)?;
+            Ok((frame, add, remove))
+        });
+    let held = match delta {
+        Err(e) => {
+            tracing::error!(
+                "package_blocklist_delta frame refused, keeping the previous list: {e}"
+            );
+            state.package_blocklist_version()
+        }
+        Ok((frame, add, remove)) => {
+            match state.change_package_blocklist(&frame.base, frame.version, &add, &remove) {
+                Ok(()) => return,
+                Err(held) => {
+                    tracing::warn!(base = %frame.base, ?held, "package_blocklist_delta not applied, asking for the full list");
+                    held
+                }
+            }
+        }
+    };
+    send_blocklist_stale(tx, held);
+}
+
+fn send_blocklist_stale(tx: &mpsc::UnboundedSender<String>, version: Option<String>) {
+    match serde_json::to_string(&crate::protocol::PackageBlocklistStale { version }) {
+        Ok(text) => {
+            let _ = tx.send(text);
+        }
+        Err(e) => tracing::warn!(error = %e, "could not encode package_blocklist_stale"),
     }
 }
 
@@ -5501,6 +5571,7 @@ mod tests {
         let (state, _rx) = crate::proxy::tests::test_state();
         let frame = |bytes: &[u8]| {
             serde_json::to_string(&crate::protocol::PackageBlocklistFrame {
+                version: "v1".to_string(),
                 list_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
             })
             .unwrap()
@@ -5547,6 +5618,126 @@ mod tests {
 
         handle_package_blocklist(&state, &frame(b"broken"));
         assert_eq!(refusal(&state), Some("malicious-package"));
+    }
+
+    fn npm_key(name: &str) -> u64 {
+        crate::package_gate::package_key(crate::policy_schema::PackageEcosystem::Npm, name, None)
+    }
+
+    fn list_b64(every_version: Vec<u64>) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(list_bytes(every_version))
+    }
+
+    fn delta_frame(base: &str, add: Vec<u64>, remove: Vec<u64>) -> String {
+        serde_json::to_string(&crate::protocol::PackageBlocklistDeltaFrame {
+            base: base.to_string(),
+            version: "v2".to_string(),
+            add_b64: list_b64(add),
+            remove_b64: list_b64(remove),
+        })
+        .unwrap()
+    }
+
+    fn hold_v1(state: &ProxyState) {
+        state.set_package_blocklist(
+            crate::package_gate::VersionedBlocklist::new(
+                "v1".to_string(),
+                crate::package_gate::PackageBlocklist::from_keys(vec![npm_key("old")], Vec::new()),
+            )
+            .unwrap(),
+        );
+    }
+
+    fn held_bytes(state: &ProxyState) -> Vec<u8> {
+        state.held_package_blocklist().unwrap().list().to_bytes()
+    }
+
+    fn list_bytes(every_version: Vec<u64>) -> Vec<u8> {
+        crate::package_gate::PackageBlocklist::from_keys(every_version, Vec::new()).to_bytes()
+    }
+
+    #[test]
+    fn a_delta_for_the_held_list_changes_it_and_its_version() {
+        let (state, _rx) = crate::proxy::tests::test_state();
+        hold_v1(&state);
+        let (tx, mut out) = mpsc::unbounded_channel();
+
+        handle_package_blocklist_delta(
+            &state,
+            &delta_frame("v1", vec![npm_key("new")], vec![npm_key("old")]),
+            &tx,
+        );
+
+        assert_eq!(state.package_blocklist_version().as_deref(), Some("v2"));
+        assert_eq!(held_bytes(&state), list_bytes(vec![npm_key("new")]));
+        assert!(out.try_recv().is_err(), "an applied delta sends nothing");
+    }
+
+    #[test]
+    fn a_delta_for_another_list_keeps_the_held_one_and_names_it() {
+        let (state, _rx) = crate::proxy::tests::test_state();
+        hold_v1(&state);
+        let (tx, mut out) = mpsc::unbounded_channel();
+
+        handle_package_blocklist_delta(
+            &state,
+            &delta_frame("v0", vec![npm_key("new")], vec![]),
+            &tx,
+        );
+
+        assert_eq!(state.package_blocklist_version().as_deref(), Some("v1"));
+        assert_eq!(held_bytes(&state), list_bytes(vec![npm_key("old")]));
+        assert_eq!(
+            out.try_recv().unwrap(),
+            r#"{"type":"package_blocklist_stale","version":"v1"}"#
+        );
+    }
+
+    #[test]
+    fn a_delta_to_a_version_that_cannot_be_one_keeps_the_held_list() {
+        let (state, _rx) = crate::proxy::tests::test_state();
+        hold_v1(&state);
+        let (tx, mut out) = mpsc::unbounded_channel();
+        let frame = serde_json::to_string(&crate::protocol::PackageBlocklistDeltaFrame {
+            base: "v1".to_string(),
+            version: "none".to_string(),
+            add_b64: list_b64(vec![]),
+            remove_b64: list_b64(vec![]),
+        })
+        .unwrap();
+
+        handle_package_blocklist_delta(&state, &frame, &tx);
+
+        assert_eq!(state.package_blocklist_version().as_deref(), Some("v1"));
+        assert_eq!(
+            out.try_recv().unwrap(),
+            r#"{"type":"package_blocklist_stale","version":"v1"}"#
+        );
+    }
+
+    #[test]
+    fn a_delta_with_no_list_held_asks_for_the_full_list() {
+        let (state, _rx) = crate::proxy::tests::test_state();
+        let (tx, mut out) = mpsc::unbounded_channel();
+
+        handle_package_blocklist_delta(&state, &delta_frame("v1", vec![], vec![]), &tx);
+
+        assert_eq!(state.package_blocklist_version(), None);
+        assert_eq!(
+            out.try_recv().unwrap(),
+            r#"{"type":"package_blocklist_stale","version":null}"#
+        );
+    }
+
+    #[test]
+    fn the_connect_header_names_the_held_list_or_none() {
+        let (state, _rx) = crate::proxy::tests::test_state();
+        let state = Some(state);
+        assert_eq!(held_blocklist_version(&state), "none");
+        assert_eq!(held_blocklist_version(&None), "none");
+        hold_v1(state.as_ref().unwrap());
+        assert_eq!(held_blocklist_version(&state), "v1");
     }
 
     #[tokio::test]

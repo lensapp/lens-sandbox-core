@@ -405,12 +405,63 @@ impl PackageBlocklist {
         self.len() == 0
     }
 
+    /// This list without the keys of `remove`, and with the keys of `add`.
+    pub fn changed_by(&self, add: &PackageBlocklist, remove: &PackageBlocklist) -> Self {
+        let keep = |keys: &[u64], removed: &[u64]| -> Vec<u64> {
+            keys.iter()
+                .copied()
+                .filter(|key| removed.binary_search(key).is_err())
+                .collect()
+        };
+        let mut every_version = keep(&self.every_version, &remove.every_version);
+        every_version.extend_from_slice(&add.every_version);
+        let mut single_versions = keep(&self.single_versions, &remove.single_versions);
+        single_versions.extend_from_slice(&add.single_versions);
+        Self::from_keys(every_version, single_versions)
+    }
+
     pub(crate) fn blocks(&self, download: &PackageDownload) -> bool {
         let every = package_key(download.ecosystem, &download.name, None);
         let single = package_key(download.ecosystem, &download.name, Some(&download.version));
         self.every_version.binary_search(&every).is_ok()
             || self.single_versions.binary_search(&single).is_ok()
     }
+}
+
+/// A blocklist with the version its sender gave it. The version is opaque: a
+/// delta names the version it changes, and the sandbox reports the version it
+/// holds when it connects, so it must survive a header as is: 1 to 64
+/// characters of `A-Z a-z 0-9 - . _ ~`, and never the word for no list.
+#[derive(Debug)]
+pub struct VersionedBlocklist {
+    version: String,
+    list: PackageBlocklist,
+}
+
+impl VersionedBlocklist {
+    pub fn new(version: String, list: PackageBlocklist) -> Result<Self, String> {
+        check_version(&version)?;
+        Ok(Self { version, list })
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn list(&self) -> &PackageBlocklist {
+        &self.list
+    }
+}
+
+fn check_version(version: &str) -> Result<(), String> {
+    let token = |c: char| c.is_ascii_alphanumeric() || "-._~".contains(c);
+    if version.is_empty() || version.len() > 64 || !version.chars().all(token) {
+        return Err(format!("the list version {version:?} is not a short token"));
+    }
+    if version == crate::protocol::NO_PACKAGE_BLOCKLIST {
+        return Err(format!("the list version cannot be {version:?}"));
+    }
+    Ok(())
 }
 
 fn read_keys(bytes: &[u8]) -> Result<(Vec<u64>, &[u8]), String> {
@@ -728,6 +779,46 @@ mod tests {
         let read = PackageBlocklist::from_bytes(&list.to_bytes()).unwrap();
         assert_eq!(read.every_version, vec![1, 2, 3]);
         assert_eq!(read.single_versions, vec![9]);
+    }
+
+    #[test]
+    fn a_change_removes_keys_and_adds_keys() {
+        let list = PackageBlocklist::from_keys(vec![1, 2, 3], vec![7, 8]);
+        let changed = list.changed_by(
+            &PackageBlocklist::from_keys(vec![4], vec![9]),
+            &PackageBlocklist::from_keys(vec![2], vec![7]),
+        );
+        assert_eq!(changed.every_version, vec![1, 3, 4]);
+        assert_eq!(changed.single_versions, vec![8, 9]);
+    }
+
+    #[test]
+    fn a_list_version_must_be_a_short_token_other_than_none() {
+        let version = |v: &str| VersionedBlocklist::new(v.to_string(), PackageBlocklist::default());
+        assert!(version("0123abcd").is_ok());
+        for bad in ["", " v1", "v1 ", "none", "a/b", &"a".repeat(65)] {
+            assert!(version(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn package_keys_match_the_host_list_builder() {
+        assert_eq!(
+            package_key(PackageEcosystem::Npm, "left-pad", None),
+            0x2a7ab3d563562f66
+        );
+        assert_eq!(
+            package_key(PackageEcosystem::Npm, "@scope/Pkg", Some("1.0.0")),
+            0x18b9a4bccf2d4e41
+        );
+        assert_eq!(
+            package_key(PackageEcosystem::Pypi, "Foo.Bar_baz-", Some("2.0")),
+            0x98285f44911f8242
+        );
+        assert_eq!(
+            package_key(PackageEcosystem::Crates, "Serde_JSON", None),
+            0x776c7d743c350a1b
+        );
     }
 
     #[test]
