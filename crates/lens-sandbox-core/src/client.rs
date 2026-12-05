@@ -19,7 +19,7 @@ use crate::connector;
 use crate::gate;
 use crate::protocol::{CredentialDecision, MessagePeek, RequestDecision};
 use crate::proxy::ProxyState;
-use crate::routing::parse_proxy_routes;
+use crate::routing::parse_routes_with;
 
 const DEFAULT_WATCH_WAIT_MS: u64 = 5_000;
 
@@ -1254,7 +1254,11 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
         tcp: Vec<crate::routing::RouteRule>,
         udp: Vec<crate::routing::RouteRule>,
     }
-    fn parse_egress_tables(network: &NetworkPolicyRaw) -> Result<Option<EgressTables>, String> {
+    fn parse_egress_tables(
+        network: &NetworkPolicyRaw,
+        deny_is_whole_host: bool,
+    ) -> Result<Option<EgressTables>, String> {
+        let parse_http = |v| parse_routes_with(v, deny_is_whole_host);
         let egress: EgressRaw = match &network.egress {
             serde_json::Value::Object(_) => serde_json::from_value(network.egress.clone())
                 .map_err(|e| format!("egress: {e}"))?,
@@ -1262,7 +1266,7 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
                 if !network.allowed_routes.is_array() {
                     return Ok(None);
                 }
-                let routes = parse_proxy_routes(&network.allowed_routes)
+                let routes = parse_http(&network.allowed_routes)
                     .map_err(|e| format!("allowedRoutes: {e}"))?;
                 return Ok(Some(EgressTables {
                     http: routes,
@@ -1274,7 +1278,7 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
         };
 
         let http = match &egress.http {
-            v if v.is_array() => parse_proxy_routes(v).map_err(|e| format!("egress.http: {e}"))?,
+            v if v.is_array() => parse_http(v).map_err(|e| format!("egress.http: {e}"))?,
             v if v.is_null() => Vec::new(),
             _ => return Err("egress.http must be an array".to_string()),
         };
@@ -1431,7 +1435,7 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
             force_deny();
         }
         (Ok((llm, package_gate)), Some(network)) => {
-            match parse_egress_tables(&network) {
+            match parse_egress_tables(&network, state.deny_is_whole_host()) {
                 Ok(Some(EgressTables {
                     http: route_rules,
                     tcp: tcp_egress_rules,
@@ -1807,6 +1811,102 @@ mod tests {
             state.policy.read().unwrap().default_verdict,
             crate::routing::Verdict::Allow
         );
+    }
+
+    /// With `deny_is_whole_host`, the rule lines and their refusal are not read, so they may be ones an older server wrote.
+    fn deny_with_rules_policy(deny_is_whole_host: bool) -> serde_json::Value {
+        let mut policy = serde_json::json!({
+            "network": {
+                "egress": {"http": [{
+                    "match": "api.example", "verdict": "deny", "transport": "direct",
+                    "rules": [{"method": "POST", "path": "/v1/keys"}]
+                }]},
+                "defaultVerdict": "allow",
+                "defaultTransport": "direct"
+            }
+        });
+        if deny_is_whole_host {
+            let route = &mut policy["network"]["egress"]["http"][0];
+            route["rules"][0]["unknownField"] = true.into();
+            route["refusal"] = serde_json::json!({"reason": "refused-call"});
+        }
+        policy
+    }
+
+    fn get_is_denied(state: &Arc<crate::proxy::ProxyState>, host: &str) -> bool {
+        let destination = format!("{host}:443");
+        let head = format!("GET /v1/repos HTTP/1.1\r\nHost: {host}");
+        let request = crate::decision::Request {
+            destination: &destination,
+            scheme: crate::routing::Scheme::Https,
+            caller: None,
+            head: &head,
+            body: b"",
+        };
+        matches!(
+            crate::decision::decide(&state.policy.read().unwrap(), &request),
+            crate::decision::Decision::Deny { .. }
+        )
+    }
+
+    async fn received_deny_with_rules(deny_is_whole_host: bool) -> Arc<crate::proxy::ProxyState> {
+        let state = test_host_state();
+        state.set_deny_is_whole_host(deny_is_whole_host);
+        let mut frame = deny_with_rules_policy(deny_is_whole_host);
+        frame["type"] = "policy".into();
+        handle_policy(
+            &frame.to_string(),
+            &Some(state.clone()),
+            &PlacedFiles::default(),
+        )
+        .await;
+        state
+    }
+
+    async fn local_deny_with_rules(deny_is_whole_host: bool) -> Arc<crate::proxy::ProxyState> {
+        let state = test_host_state();
+        state.set_deny_is_whole_host(deny_is_whole_host);
+        apply_local_policy(
+            &deny_with_rules_policy(deny_is_whole_host).to_string(),
+            &Some(state.clone()),
+            &PlacedFiles::default(),
+        )
+        .await;
+        state
+    }
+
+    #[tokio::test]
+    async fn given_deny_is_whole_host_when_a_received_deny_carries_rules_then_its_whole_host_is_denied()
+     {
+        let state = received_deny_with_rules(true).await;
+        assert!(get_is_denied(&state, "api.example"));
+        assert!(!get_is_denied(&state, "other.example"));
+    }
+
+    #[tokio::test]
+    async fn given_deny_is_not_whole_host_when_a_received_deny_carries_rules_then_only_its_calls_are_refused()
+     {
+        assert!(!get_is_denied(
+            &received_deny_with_rules(false).await,
+            "api.example"
+        ));
+    }
+
+    #[tokio::test]
+    async fn given_deny_is_whole_host_when_a_local_deny_carries_rules_then_its_whole_host_is_denied()
+     {
+        let state = local_deny_with_rules(true).await;
+        assert!(get_is_denied(&state, "api.example"));
+        assert!(!get_is_denied(&state, "other.example"));
+    }
+
+    #[tokio::test]
+    async fn given_deny_is_not_whole_host_when_a_local_deny_carries_rules_then_only_its_calls_are_refused()
+     {
+        assert!(!get_is_denied(
+            &local_deny_with_rules(false).await,
+            "api.example"
+        ));
     }
 
     fn hub_fill_frame(placeholder: Option<&str>, value: &str) -> serde_json::Value {
