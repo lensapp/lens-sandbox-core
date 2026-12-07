@@ -25,4 +25,5 @@ pub mod task_memory;
 pub(crate) mod trust;
 pub mod workload_launcher;
 
+pub use listen::channel_provider;
 pub use run::run;

@@ -4,7 +4,8 @@ use std::collections::HashMap;
 
 use lens_sandbox_core::channel::{self, ChannelTls, SUPERVISOR_NAME};
 use rcgen::{
-    BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
+    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+    KeyUsagePurpose,
 };
 
 /// The supervisor leaf can only dial, and each runtime leaf can only serve
@@ -23,12 +24,12 @@ impl ChannelPki {
         let mut ca_params = CertificateParams::new(Vec::<String>::new())?;
         ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
         ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign];
-        let ca = ca_params.self_signed(&ca_key)?;
+        let ca = CertifiedIssuer::self_signed(ca_params, ca_key)?;
         let leaf = |name: String, usage: ExtendedKeyUsagePurpose| {
             let key = KeyPair::generate()?;
             let mut params = CertificateParams::new(vec![name])?;
             params.extended_key_usages = vec![usage];
-            let cert = params.signed_by(&key, &ca, &ca_key)?;
+            let cert = params.signed_by(&key, &ca)?;
             Ok::<_, rcgen::Error>(ChannelTls {
                 ca: ca.pem().into_bytes(),
                 cert: cert.pem().into_bytes(),
