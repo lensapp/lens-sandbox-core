@@ -214,37 +214,6 @@ pub struct AuthorizationFill {
     pub username: String,
 }
 
-/// Client certificate configuration for mTLS upstream connections.
-/// Used for kubeconfig-style credentials where the proxy presents
-/// client certificates to the upstream server on behalf of the agent.
-///
-/// `PrivateKeyDer` does not implement `Clone` — use `clone_key()` manually.
-#[derive(Debug)]
-pub struct ClientCertConfig {
-    pub cert_chain: Vec<rustls::pki_types::CertificateDer<'static>>,
-    pub private_key: rustls::pki_types::PrivateKeyDer<'static>,
-    pub ca_certs: Vec<rustls::pki_types::CertificateDer<'static>>,
-    pub dial_addr: String,
-    pub tls_server_name: String,
-    /// Original Host header to send to upstream. When set, the MITM
-    /// rewrites the Host header in the first HTTP request to this value.
-    /// Used for path-based gateways (e.g. Rancher) that route by Host.
-    pub upstream_host_header: Option<String>,
-}
-
-impl Clone for ClientCertConfig {
-    fn clone(&self) -> Self {
-        Self {
-            cert_chain: self.cert_chain.clone(),
-            private_key: self.private_key.clone_key(),
-            ca_certs: self.ca_certs.clone(),
-            dial_addr: self.dial_addr.clone(),
-            tls_server_name: self.tls_server_name.clone(),
-            upstream_host_header: self.upstream_host_header.clone(),
-        }
-    }
-}
-
 /// Shared state for the proxy — upstream + routes can be updated at runtime.
 pub struct ProxyState {
     pub upstream: Mutex<Option<SandboxUpstream>>,
@@ -263,9 +232,6 @@ pub struct ProxyState {
     /// Ephemeral CA for MITM TLS interception — lazily initialized on first
     /// policy with credentials or HTTP rules.
     pub ephemeral_ca: std::sync::OnceLock<Arc<crate::ca::EphemeralCa>>,
-    /// Client certificate configs for mTLS upstream connections (e.g. kube API).
-    /// Keyed by "host:port" (e.g. "host.docker.internal:6443").
-    pub client_certs: RwLock<HashMap<String, ClientCertConfig>>,
     /// Domain-scoped credential placeholder → real value mapping for URI rewriting.
     /// Keyed by domain (lowercase). Only domains with `uriPlaceholder` injections
     /// trigger MITM for URI rewriting (not globally).
@@ -513,17 +479,6 @@ pub(crate) fn collect_header_injections(
         }
     }
     matched
-}
-
-/// The upstream and client certificate a `forward` route sends `target_host`
-/// (`host:port`) to, when a route has one.
-pub(crate) fn forward_route(state: &ProxyState, target_host: &str) -> Option<ClientCertConfig> {
-    state
-        .client_certs
-        .read()
-        .unwrap()
-        .get(&target_host.to_lowercase())
-        .cloned()
 }
 
 /// The HTTP rules that govern a destination the proxy is about to dial on its
@@ -842,7 +797,6 @@ impl ProxyState {
             queued_refusals: std::sync::Mutex::default(),
             credential_injections: RwLock::new(HashMap::new()),
             ephemeral_ca: std::sync::OnceLock::new(),
-            client_certs: RwLock::new(HashMap::new()),
             uri_placeholder_injections: RwLock::new(HashMap::new()),
             token_answers: RwLock::new(HashMap::new()),
             extra_ca_certs: RwLock::new(Vec::new()),
@@ -1975,8 +1929,6 @@ async fn handle_connect(
 
     let hostname = extract_hostname(target_host);
 
-    let forward = forward_route(state, target_host);
-
     // Collect credential injections AFTER the gate resolves: accepting an integration
     // offer during a Verdict::Ask hold arms a credential mid-connection, and the resumed
     // request must MITM to inject it. Collecting before the gate would use a stale (empty)
@@ -1992,11 +1944,8 @@ async fn handle_connect(
         Transport::Direct => {
             let uri_placeholders = collect_uri_placeholders(state, target_host);
             // A deferred door has a question to ask before anything leaves, which
-            // only the MITM can ask, however the policy has changed since. A
-            // forward route's client certificate goes on the connection the MITM
-            // opens.
+            // only the MITM can ask, however the policy has changed since.
             let needs_mitm = deferred
-                || forward.is_some()
                 || needs_interception(
                     state,
                     target_host,
@@ -2043,10 +1992,8 @@ async fn handle_connect(
             tracing::debug!(
                 target = %target_host,
                 has_injections = injections.is_some(),
-                has_forward = forward.is_some(),
                 has_http_rules = !domain_http_rules.is_empty(),
                 has_ephemeral_ca = state.ephemeral_ca.get().is_some(),
-                client_cert_keys = ?state.client_certs.read().unwrap().keys().collect::<Vec<_>>(),
                 "proxy DIRECT dispatch decision"
             );
 
@@ -2059,7 +2006,6 @@ async fn handle_connect(
                 let mode = crate::mitm::UpstreamMode::DirectTls {
                     host: hostname.to_string(),
                     port,
-                    forward,
                 };
                 let extra_certs = state.extra_ca_certs.read().unwrap().clone();
                 let ctx = crate::mitm::MitmContext {
@@ -2589,7 +2535,6 @@ async fn handle_https_forward(
         Transport::Direct => crate::mitm::UpstreamMode::DirectTls {
             host: hostname.clone(),
             port,
-            forward: forward_route(state, target_host),
         },
         // The proxy answers this host's token requests itself, so its tunnel
         // opens only for a request that is forwarded — as on the CONNECT door.
@@ -3105,9 +3050,8 @@ fn tcp_egress_verdict_for_hostport(
 /// connection — see [`tcp_egress_admits`] for what that changes.
 ///
 /// Every dial to a destination the workload names goes through here — the raw
-/// doors and the MITM upstream. A `forward` route's address goes through
-/// [`connect_forward_under_policy`], so no path reaches the network with the
-/// tcp table unread.
+/// doors and the MITM upstream — so no path reaches the network with the tcp
+/// table unread.
 pub(crate) async fn connect_egress_under_policy(
     state: &Arc<ProxyState>,
     target_host: &str,
@@ -3123,28 +3067,6 @@ pub(crate) async fn connect_egress_under_policy(
         &extract_hostname(target_host),
         port,
         |ip| tcp_egress_admits(state, ip, port, caller, already_gated),
-    )
-    .await
-}
-
-/// Dial the address a `forward` route names under the `egress.tcp` table, but
-/// not the SSRF floor: the server chose that address, not the workload, and the
-/// route's CA and `tlsServerName` authenticate the peer before any request byte
-/// is sent. A gateway on the developer's host can be link-local, such as
-/// rootless Podman's `169.254.1.2`.
-pub(crate) async fn connect_forward_under_policy(
-    state: &Arc<ProxyState>,
-    dial_addr: &str,
-    caller: Option<&crate::peer_process::PeerProcess>,
-) -> std::io::Result<TcpStream> {
-    let port = extract_port(dial_addr, 443);
-    let resolve_limit = *state.resolve_timeout.read().unwrap();
-    crate::egress::connect_tcp_resolve_where(
-        resolve_limit,
-        state.egress.as_ref(),
-        &extract_hostname(dial_addr),
-        port,
-        |ip| tcp_egress_admits(state, ip, port, caller, Gated::NotAsked),
     )
     .await
 }
@@ -3994,7 +3916,6 @@ async fn handle_transparent_tls(
             let mode = crate::mitm::UpstreamMode::DirectTls {
                 host: hostname.clone(),
                 port: orig_dst.port(),
-                forward: forward_route(state, &target_host),
             };
             crate::mitm::handle_mitm_pre_accepted(tls_client, &hostname, mode, &ctx).await?;
         }
@@ -5041,9 +4962,6 @@ pub(crate) mod tests {
 
     #[path = "dial_failure_tests.rs"]
     mod dial_failure;
-    /// A `forward` route, end to end. Its own file: this one is long enough.
-    #[path = "forward_tests.rs"]
-    mod forward;
     #[path = "refused_call_tests.rs"]
     mod refused_call;
     #[path = "signed_door_tests.rs"]
@@ -11389,7 +11307,7 @@ pub(crate) mod tests {
         }]))
         .unwrap();
         let mut policy = state.policy.write().unwrap();
-        policy.routes = routes.into_iter().map(|parsed| parsed.rule).collect();
+        policy.routes = routes;
         policy.default_verdict = Verdict::Deny;
     }
 

@@ -161,14 +161,14 @@ async fn run_under(
     };
     let acceptor = TlsAcceptor::from(build_ephemeral_server_config(&ca, HOST).unwrap());
     let tls_client = acceptor.accept(client_stream).await.unwrap();
-    let (tls_client, head, meta) = mitm_inject_after_accept(tls_client, HOST, &ctx, false, None)
+    let (tls_client, head, meta) = mitm_inject_after_accept(tls_client, HOST, &ctx, false)
         .await
         .unwrap();
 
     // The dial the proxy makes, pointed at the test origin.
     let dial = async || {
         let stream = TcpStream::connect(upstream_addr).await?;
-        connect_upstream_tls(stream, HOST, Some(ca_root_store(&ca)), None, &[]).await
+        connect_upstream_tls(stream, HOST, Some(ca_root_store(&ca)), &[]).await
     };
     let mut tls_upstream = dial().await.unwrap();
     write_request_head_and_body(&mut tls_upstream, &head, &meta)

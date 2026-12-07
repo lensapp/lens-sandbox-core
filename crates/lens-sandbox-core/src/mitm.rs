@@ -18,13 +18,8 @@ use crate::routing::{CONFLICT_REASON, HttpRule};
 
 /// How to reach the upstream server after terminating client TLS.
 pub enum UpstreamMode {
-    /// Direct TCP + TLS to target (used for `action: "direct"` routes), or
-    /// to the upstream a `forward` route names, with its client certificate.
-    DirectTls {
-        host: String,
-        port: u16,
-        forward: Option<crate::proxy::ClientCertConfig>,
-    },
+    /// Direct TCP + TLS to target (used for `action: "direct"` routes).
+    DirectTls { host: String, port: u16 },
     /// Pre-established tunnel + TLS (for HTTPS services behind a tunnel).
     /// The inner stream is type-erased so plain TCP and TLS-wrapped tunnels
     /// (when the Lens Sandbox HTTPS port fronts the proxy) share the same path.
@@ -310,30 +305,19 @@ where
 
     // Read/inject headers BEFORE connecting upstream, so a stalling client
     // doesn't hold open upstream connections.
-    let forward = match &upstream_mode {
-        UpstreamMode::DirectTls { forward, .. } => forward.as_ref(),
-        _ => None,
-    };
     let (mut tls_client, modified, meta) =
-        mitm_inject_after_accept(tls_client, target_host, ctx, is_tunnel, forward).await?;
+        mitm_inject_after_accept(tls_client, target_host, ctx, is_tunnel).await?;
 
     match upstream_mode {
-        UpstreamMode::DirectTls {
-            host,
-            port,
-            forward,
-        } => {
+        UpstreamMode::DirectTls { host, port } => {
             // An `llm` route sends this request to a host the sandbox never
             // named. Everything below treats that host as the destination, so
             // the dial, the SNI, and the certificate check are the backend's.
-            let (host, port, forward) = match &meta.redirect {
-                Some(redirect) => (redirect.host.clone(), redirect.port, None),
-                None => (host, port, forward),
+            let (host, port) = match &meta.redirect {
+                Some(redirect) => (redirect.host.clone(), redirect.port),
+                None => (host, port),
             };
             let dial = async || {
-                if let Some(forward) = &forward {
-                    return dial_forward(ctx, forward).await;
-                }
                 // Through the policy-aware dial, not a bare one: an `egress.tcp`
                 // CIDR rule binds by address, so this is the first point at which
                 // it can be applied to a target the client named. Skipping it
@@ -346,7 +330,7 @@ where
                     crate::proxy::Gated::NotAsked,
                 )
                 .await?;
-                connect_upstream_tls(target_stream, &host, None, None, ctx.extra_ca_certs).await
+                connect_upstream_tls(target_stream, &host, None, ctx.extra_ca_certs).await
             };
             let mut tls_upstream = match dial().await {
                 Ok(upstream) => upstream,
@@ -493,14 +477,14 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let mut tls_upstream =
-        connect_upstream_tls(upstream, target_host, None, None, ctx.extra_ca_certs).await?;
+        connect_upstream_tls(upstream, target_host, None, ctx.extra_ca_certs).await?;
     write_request_head_and_body(&mut tls_upstream, modified, meta).await?;
     let denial = match reopen {
         Some(target) => {
             let dial = async || {
                 let upstream =
                     crate::proxy::open_upstream_tunnel(ctx.state, target, ctx.actor).await?;
-                connect_upstream_tls(upstream, target_host, None, None, ctx.extra_ca_certs).await
+                connect_upstream_tls(upstream, target_host, None, ctx.extra_ca_certs).await
             };
             forward_renewing(tls_client, tls_upstream, meta, ctx.state, dial).await?
         }
@@ -1543,7 +1527,6 @@ async fn mitm_inject_after_accept<C>(
     target_host: &str,
     ctx: &MitmContext<'_>,
     is_tunnel: bool,
-    forward: Option<&crate::proxy::ClientCertConfig>,
 ) -> Result<(C, String, RequestMeta), Box<dyn std::error::Error + Send + Sync>>
 where
     C: AsyncRead + AsyncWrite + Unpin,
@@ -1718,17 +1701,7 @@ where
         Some(destination) => {
             crate::llm::head::rewrite_for_backend(&header_str, &destination.redirect)
         }
-        // A `forward` route's gateway routes by the Host it names. Every step
-        // below writes on this head, so a credential is injected or signed for
-        // the head the gateway gets. A signed request keeps its `Authorization`:
-        // it holds the placeholder signature the signer replaces.
-        None => match forward.and_then(|f| f.upstream_host_header.as_deref()) {
-            Some(gateway_host) if signed => rewrite_host_header(&header_str, gateway_host),
-            Some(gateway_host) => {
-                without_authorization(&rewrite_host_header(&header_str, gateway_host))
-            }
-            None => header_str.to_string(),
-        },
+        None => header_str.to_string(),
     };
 
     if signed && is_upgrade {
@@ -2090,12 +2063,6 @@ where
         let mut metadata = serde_json::json!({
             "host": target_host, "mitm": true, "tunnel": is_tunnel
         });
-        if destination.is_none()
-            && forward.is_some()
-            && let Some(object) = metadata.as_object_mut()
-        {
-            object.insert("tls_bridge".into(), true.into());
-        }
         if let (Some(service), Some(object)) = (&signed_service, metadata.as_object_mut()) {
             object.insert("aws_resign".into(), true.into());
             object.insert("service".into(), service.clone().into());
@@ -2224,10 +2191,9 @@ where
         .map_err(|e| e.to_string())
 }
 
-/// The client config of an upstream TLS connection, with the roots it trusts and its client certificate.
+/// The client config of an upstream TLS connection, with the roots it trusts.
 fn upstream_client_config(
     test_root_store: Option<rustls::RootCertStore>,
-    client_cert: Option<&crate::proxy::ClientCertConfig>,
     extra_ca_certs: &[rustls::pki_types::CertificateDer<'static>],
 ) -> Result<rustls::ClientConfig, Box<dyn std::error::Error + Send + Sync>> {
     let mut root_store = test_root_store.unwrap_or_else(|| {
@@ -2236,122 +2202,32 @@ fn upstream_client_config(
         store
     });
 
-    // Add custom CA certs from client cert config (e.g. kube API CA)
-    if let Some(cc) = client_cert {
-        for ca_cert in &cc.ca_certs {
-            root_store
-                .add(ca_cert.clone())
-                .map_err(|e| format!("failed to add CA cert to root store: {e}"))?;
-        }
-    }
-
     // Add extra CA certs (e.g. proxy CA for self-signed upstream)
     for cert in extra_ca_certs {
         let _ = root_store.add(cert.clone());
     }
 
-    let builder = crate::tls::client_config()?.with_root_certificates(root_store);
-    Ok(if let Some(cc) = client_cert {
-        builder
-            .with_client_auth_cert(cc.cert_chain.clone(), cc.private_key.clone_key())
-            .map_err(|e| format!("failed to configure client auth: {e}"))?
-    } else {
-        builder.with_no_client_auth()
-    })
+    Ok(crate::tls::client_config()?
+        .with_root_certificates(root_store)
+        .with_no_client_auth())
 }
 
 /// Upstream TLS phase: wrap a TCP stream (direct or tunnel) with TLS.
 /// `test_root_store` overrides webpki roots — only used in tests.
-/// When `client_cert` is provided, adds the CA certs to the root store and
-/// uses client certificate authentication for mTLS.
 /// `extra_ca_certs` adds additional trusted CAs (e.g. proxy CA for self-signed upstream).
 async fn connect_upstream_tls<S>(
     upstream: S,
     target_host: &str,
     test_root_store: Option<rustls::RootCertStore>,
-    client_cert: Option<&crate::proxy::ClientCertConfig>,
     extra_ca_certs: &[rustls::pki_types::CertificateDer<'static>],
 ) -> Result<tokio_rustls::client::TlsStream<S>, Box<dyn std::error::Error + Send + Sync>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let client_config = upstream_client_config(test_root_store, client_cert, extra_ca_certs)?;
+    let client_config = upstream_client_config(test_root_store, extra_ca_certs)?;
     let connector = TlsConnector::from(Arc::new(client_config));
     let server_name = ServerName::try_from(target_host.to_string())?;
     Ok(connector.connect(server_name, upstream).await?)
-}
-
-/// Reach the upstream a `forward` route names, with its client certificate.
-async fn dial_forward(
-    ctx: &MitmContext<'_>,
-    forward: &crate::proxy::ClientCertConfig,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, Box<dyn std::error::Error + Send + Sync>> {
-    let upstream = crate::proxy::connect_forward_under_policy(
-        ctx.state,
-        &forward.dial_addr,
-        ctx.actor.process(),
-    )
-    .await?;
-    connect_upstream_tls(upstream, &forward.tls_server_name, None, Some(forward), &[]).await
-}
-
-/// `header_block` without its `Authorization` header: the synthetic
-/// kubeconfig's dummy token (e.g. `Bearer lens-sandbox-proxy-auth`), which the
-/// client certificate stands in for, and which could confuse a gateway.
-fn without_authorization(header_block: &str) -> String {
-    header_block
-        .split("\r\n")
-        .filter(|line| !line.to_ascii_lowercase().starts_with("authorization:"))
-        .collect::<Vec<_>>()
-        .join("\r\n")
-}
-
-/// Rewrite headers for a `forward` route: replace Host with the original
-/// upstream hostname, and manage Connection semantics.
-///
-/// For non-upgrade requests, forces `Connection: close` so each request on a
-/// keep-alive socket gets the correct Host. For upgrade requests
-/// (WebSocket/SPDY), leaves Connection alone so the upgrade can proceed.
-fn rewrite_host_header(header_block: &str, new_host: &str) -> String {
-    let mut lines: Vec<String> = Vec::new();
-    let mut is_upgrade = false;
-    let mut host_found = false;
-
-    for line in header_block.split("\r\n") {
-        if line.is_empty() {
-            continue;
-        }
-        let lower = line.to_ascii_lowercase();
-        if lower.starts_with("host:") {
-            lines.push(format!("Host: {new_host}"));
-            host_found = true;
-        } else if lower.starts_with("connection:") && lower.contains("upgrade") {
-            is_upgrade = true;
-            lines.push(line.to_string());
-        } else if lower.starts_with("connection:") {
-            // Drop existing Connection header — we'll add our own below
-            continue;
-        } else {
-            lines.push(line.to_string());
-        }
-    }
-
-    if !host_found {
-        // Insert Host after the request line
-        if lines.len() > 1 {
-            lines.insert(1, format!("Host: {new_host}"));
-        } else {
-            lines.push(format!("Host: {new_host}"));
-        }
-    }
-
-    // For non-upgrade requests, force Connection: close so keep-alive
-    // doesn't cause the second request to have the wrong Host
-    if !is_upgrade {
-        lines.push("Connection: close".to_string());
-    }
-
-    lines.join("\r\n")
 }
 
 /// Inject credential headers into an HTTP/1.1 header block.
@@ -2611,7 +2487,7 @@ pub(crate) async fn connect_upstream_tls_public(
     target_host: &str,
     extra_ca_certs: &[rustls::pki_types::CertificateDer<'static>],
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, Box<dyn std::error::Error + Send + Sync>> {
-    connect_upstream_tls(upstream, target_host, None, None, extra_ca_certs).await
+    connect_upstream_tls(upstream, target_host, None, extra_ca_certs).await
 }
 
 #[cfg(test)]
@@ -2622,7 +2498,7 @@ mod tests {
 
     #[test]
     fn given_an_upstream_when_lns_dials_it_then_the_hybrid_post_quantum_group_comes_first() {
-        let config = upstream_client_config(None, None, &[]).unwrap();
+        let config = upstream_client_config(None, &[]).unwrap();
 
         assert_eq!(
             config.crypto_provider().kx_groups[0].name(),
@@ -3166,33 +3042,6 @@ mod tests {
         assert!(result.starts_with("GET /AAA/BBB HTTP/1.1\r\n"), "{result}");
     }
 
-    #[test]
-    fn the_dummy_token_is_dropped_and_the_rest_kept() {
-        let headers = "GET /api/v1/nodes HTTP/1.1\r\nHost: host.docker.internal\r\nAuthorization: Bearer lens-sandbox-proxy-auth\r\nAccept: application/json";
-        let result = without_authorization(headers);
-        assert!(result.contains("Host: host.docker.internal"), "{result}");
-        assert!(
-            !result.contains("Authorization"),
-            "dummy bearer token should be stripped: {result}"
-        );
-        assert!(result.contains("Accept: application/json"), "{result}");
-    }
-
-    #[test]
-    fn rewrite_host_header_preserves_upgrade_connection() {
-        let headers = "GET /api/v1/pods/exec HTTP/1.1\r\nHost: host.docker.internal\r\nConnection: Upgrade\r\nUpgrade: SPDY/3.1\r\nAuthorization: Bearer lens-sandbox-proxy-auth";
-        let result = rewrite_host_header(headers, "rancher.example.com:443");
-        assert!(
-            result.contains("Connection: Upgrade"),
-            "upgrade Connection should be preserved: {result}"
-        );
-        assert!(
-            !result.contains("Connection: close"),
-            "should not add Connection: close for upgrades: {result}"
-        );
-        assert!(result.contains("Host: rancher.example.com:443"), "{result}");
-    }
-
     /// Build a TLS server config using a cert from the ephemeral CA for the given hostname.
     fn test_tls_server_config(ca: &EphemeralCa, hostname: &str) -> Arc<rustls::ServerConfig> {
         let keys = ca.certified_keys_for_domain(hostname).unwrap();
@@ -3419,7 +3268,7 @@ mod tests {
         let acceptor = TlsAcceptor::from(mitm_server_config);
         let tls_client_stream = acceptor.accept(client_stream).await.unwrap();
         let mitm_result =
-            mitm_inject_after_accept(tls_client_stream, hostname, &test_ctx, is_tunnel, None).await;
+            mitm_inject_after_accept(tls_client_stream, hostname, &test_ctx, is_tunnel).await;
 
         // If MITM denied the request (HTTP rules), collect audit events and return
         let (tls_client, modified, meta) = match mitm_result {
@@ -3439,7 +3288,7 @@ mod tests {
 
         let ca_root_store = ca_root_store(&ca);
         let mut tls_upstream =
-            connect_upstream_tls(upstream_stream, hostname, Some(ca_root_store), None, &[])
+            connect_upstream_tls(upstream_stream, hostname, Some(ca_root_store), &[])
                 .await
                 .unwrap();
 
@@ -3750,7 +3599,7 @@ mod tests {
         };
         let acceptor = TlsAcceptor::from(build_ephemeral_server_config(&ca, hostname).unwrap());
         let tls_client = acceptor.accept(client_stream).await.unwrap();
-        let outcome = match mitm_inject_after_accept(tls_client, hostname, &ctx, true, None).await {
+        let outcome = match mitm_inject_after_accept(tls_client, hostname, &ctx, true).await {
             Ok((mut tls_client, head, meta)) => {
                 tls_client.shutdown().await.ok();
                 Ok((head, meta.buffered_body))
@@ -3844,7 +3693,7 @@ mod tests {
         }
         let acceptor = TlsAcceptor::from(build_ephemeral_server_config(&ca, hostname).unwrap());
         let tls_client = acceptor.accept(client_stream).await.unwrap();
-        let outcome = match mitm_inject_after_accept(tls_client, hostname, &ctx, true, None).await {
+        let outcome = match mitm_inject_after_accept(tls_client, hostname, &ctx, true).await {
             Ok((mut tls_client, head, meta)) => {
                 tls_client.shutdown().await.ok();
                 Ok((head, meta.buffered_body))
@@ -4064,7 +3913,7 @@ mod tests {
             };
             let acceptor = TlsAcceptor::from(build_ephemeral_server_config(&ca, hostname).unwrap());
             let tls_client = acceptor.accept(client_stream).await.unwrap();
-            match mitm_inject_after_accept(tls_client, hostname, &ctx, true, None).await {
+            match mitm_inject_after_accept(tls_client, hostname, &ctx, true).await {
                 Ok((mut tls_client, _, _)) => {
                     tls_client.shutdown().await.ok();
                     true
@@ -6602,22 +6451,17 @@ mod tests {
             let acceptor = TlsAcceptor::from(mitm_server_config);
             let tls_client_stream = acceptor.accept(client_stream).await.unwrap();
             let mitm_result =
-                mitm_inject_after_accept(tls_client_stream, hostname, &test_ctx, true, None).await;
+                mitm_inject_after_accept(tls_client_stream, hostname, &test_ctx, true).await;
             // test_ctx and audit_tx fall out of scope at the end of this
             // block, which releases the borrow and lets the channel close.
 
             match mitm_result {
                 Ok((tls_client, modified, meta)) => {
                     let ca_root_store = ca_root_store(&ca);
-                    let mut tls_upstream = connect_upstream_tls(
-                        upstream_stream,
-                        hostname,
-                        Some(ca_root_store),
-                        None,
-                        &[],
-                    )
-                    .await
-                    .unwrap();
+                    let mut tls_upstream =
+                        connect_upstream_tls(upstream_stream, hostname, Some(ca_root_store), &[])
+                            .await
+                            .unwrap();
                     tls_upstream.write_all(modified.as_bytes()).await.unwrap();
                     tls_upstream.write_all(b"\r\n\r\n").await.unwrap();
                     if let Err(e) = forward_or_bridge(tls_client, tls_upstream, &meta).await {
@@ -7121,13 +6965,13 @@ mod tests {
         let acceptor = TlsAcceptor::from(mitm_server_config);
         let tls_client_stream = acceptor.accept(client_stream).await.unwrap();
         let (tls_client, modified, meta) =
-            mitm_inject_after_accept(tls_client_stream, hostname, &test_ctx, true, None)
+            mitm_inject_after_accept(tls_client_stream, hostname, &test_ctx, true)
                 .await
                 .expect("mitm_inject_after_accept should succeed on Allow + armed");
 
         let ca_root_store = ca_root_store(&ca);
         let mut tls_upstream =
-            connect_upstream_tls(upstream_stream, hostname, Some(ca_root_store), None, &[])
+            connect_upstream_tls(upstream_stream, hostname, Some(ca_root_store), &[])
                 .await
                 .unwrap();
         tls_upstream.write_all(modified.as_bytes()).await.unwrap();
@@ -7295,13 +7139,13 @@ mod tests {
             let acceptor = TlsAcceptor::from(mitm_server_config);
             let tls_client_stream = acceptor.accept(client_stream).await.unwrap();
             let (tls_client, modified, meta) =
-                mitm_inject_after_accept(tls_client_stream, hostname, &test_ctx, true, None)
+                mitm_inject_after_accept(tls_client_stream, hostname, &test_ctx, true)
                     .await
                     .expect("multi-cred allow + arm should succeed");
 
             let ca_root_store = ca_root_store(&ca);
             let mut tls_upstream =
-                connect_upstream_tls(upstream_stream, hostname, Some(ca_root_store), None, &[])
+                connect_upstream_tls(upstream_stream, hostname, Some(ca_root_store), &[])
                     .await
                     .unwrap();
             tls_upstream.write_all(modified.as_bytes()).await.unwrap();
@@ -7402,7 +7246,6 @@ mod tests {
             UpstreamMode::DirectTls {
                 host: "203.0.113.9".to_string(),
                 port: 443,
-                forward: None,
             },
             &ctx,
         )

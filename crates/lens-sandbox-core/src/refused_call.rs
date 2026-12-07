@@ -1014,9 +1014,6 @@ mod tests {
             "rules": lines,
         }]))
         .unwrap()
-        .into_iter()
-        .map(|parsed| parsed.rule)
-        .collect()
     }
 
     /// What the refused calls `lines` decide for `head` with `body`.
