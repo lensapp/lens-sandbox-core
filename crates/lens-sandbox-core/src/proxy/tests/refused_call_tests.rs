@@ -30,10 +30,7 @@ fn refusing_policy(extra_tcp: Vec<RouteRule>) -> NetworkPolicy {
             ]
         }
     ]))
-    .unwrap()
-    .into_iter()
-    .map(|parsed| parsed.rule)
-    .collect();
+    .unwrap();
     NetworkPolicy {
         routes,
         default_verdict: Verdict::Deny,
@@ -389,10 +386,7 @@ fn body_policy() -> NetworkPolicy {
             ]
         }
     ]))
-    .unwrap()
-    .into_iter()
-    .map(|parsed| parsed.rule)
-    .collect();
+    .unwrap();
     NetworkPolicy {
         routes,
         default_verdict: Verdict::Deny,
@@ -547,10 +541,7 @@ async fn a_bodiless_request_to_a_host_with_a_body_refused_call_goes_on() {
             "rules": [{ "json": { "type": "service-account-token" } }]
         }
     ]))
-    .unwrap()
-    .into_iter()
-    .map(|parsed| parsed.rule)
-    .collect();
+    .unwrap();
     let policy = NetworkPolicy {
         routes,
         default_verdict: Verdict::Deny,
@@ -581,10 +572,7 @@ async fn a_bodiless_request_with_a_content_encoding_goes_on() {
             "rules": [{ "json": { "role": "admin" } }]
         }
     ]))
-    .unwrap()
-    .into_iter()
-    .map(|parsed| parsed.rule)
-    .collect();
+    .unwrap();
     let policy = NetworkPolicy {
         routes,
         default_verdict: Verdict::Deny,

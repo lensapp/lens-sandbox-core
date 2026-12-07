@@ -372,48 +372,6 @@
         }
       ]
     },
-    "ForwardConfig": {
-      "description": "TLS bridge forwarding config for tunnel-routed connections.",
-      "type": "object",
-      "properties": {
-        "caPem": {
-          "description": "CA certificate PEM for upstream verification.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "certPem": {
-          "description": "Client certificate PEM.",
-          "type": "string"
-        },
-        "dialAddr": {
-          "description": "Address to dial through the tunnel.",
-          "type": "string"
-        },
-        "keyPem": {
-          "description": "Client private key PEM.",
-          "type": "string"
-        },
-        "tlsServerName": {
-          "description": "TLS server name for upstream verification.",
-          "type": "string"
-        },
-        "upstreamHostHeader": {
-          "description": "Host header to send to upstream (for path-based gateways).",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "dialAddr",
-        "tlsServerName",
-        "certPem",
-        "keyPem"
-      ]
-    },
     "GraphqlArgumentMatch": {
       "description": "One condition on the arguments of one GraphQL root field.",
       "type": "object",
@@ -958,17 +916,6 @@
           "type": [
             "string",
             "null"
-          ]
-        },
-        "forward": {
-          "description": "Forwarding config for tunnel-routed connections (mTLS bridge).\nServer-injected — not set in user-defined policies.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ForwardConfig"
-            },
-            {
-              "type": "null"
-            }
           ]
         },
         "match": {

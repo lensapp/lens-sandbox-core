@@ -10,7 +10,7 @@ use crate::policy_schema::{Credential, LlmPolicy, NetworkPolicy};
 /// Bump to today's date in the same commit as any change to `policy_schema.rs`
 /// or the wire types in this file — an older sandbox must not accept a policy it
 /// cannot enforce.
-pub const SANDBOX_PROTOCOL_DATE: &str = "2026-12-01";
+pub const SANDBOX_PROTOCOL_DATE: &str = "2026-12-07";
 
 /// A file to write before executing a command.
 ///
@@ -538,7 +538,8 @@ impl NetworkSection {
     }
 }
 
-/// A received section may hold an mTLS key in a route's `forward`, so only its defaults render.
+/// A received section is unchecked JSON: an old sender may still put an mTLS key in a route's
+/// removed `forward`, so only its defaults render.
 impl std::fmt::Debug for NetworkSection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.0 {

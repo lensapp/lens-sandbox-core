@@ -49,24 +49,14 @@ pub enum RouteMatcher {
     HostPort(String, u16),
 }
 
-/// A route rule paired with its optional raw forwarding config.
-/// Returned by `parse_proxy_routes` — the forward config carries raw PEM strings
-/// that `handle_policy` parses into `ClientCertConfig` for the proxy state.
-pub struct ParsedRoute {
-    pub rule: RouteRule,
-    pub forward: Option<crate::policy_schema::ForwardConfig>,
-}
-
 /// Parse a JSON array of route rules (used by the `policy` message handler).
-pub fn parse_proxy_routes(json: &serde_json::Value) -> Result<Vec<ParsedRoute>, String> {
+pub fn parse_proxy_routes(json: &serde_json::Value) -> Result<Vec<RouteRule>, String> {
     let arr = json.as_array().ok_or("proxyRoutes must be an array")?;
     arr.iter()
         .map(|v| {
             let raw: crate::policy_schema::RouteRule =
                 serde_json::from_value(v.clone()).map_err(|e| format!("invalid route: {e}"))?;
-            let forward = raw.forward.clone();
-            let rule: RouteRule = raw.try_into()?;
-            Ok(ParsedRoute { rule, forward })
+            raw.try_into()
         })
         .collect()
 }
@@ -79,6 +69,13 @@ impl TryFrom<crate::policy_schema::RouteRule> for RouteRule {
         let transport = raw.transport;
 
         let matcher = parse_matcher(&raw.match_pattern)?;
+
+        if raw.forward.is_some() {
+            return Err(format!(
+                "route {} carries forward, and forward routes were removed",
+                raw.match_pattern
+            ));
+        }
 
         if verdict == Verdict::Deny && !raw.rules.is_empty() {
             return refused_calls_rule(raw, matcher);
@@ -1953,7 +1950,7 @@ mod tests {
 
     fn parse_routes(json: &str) -> Result<Vec<RouteRule>, String> {
         let val: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
-        parse_proxy_routes(&val).map(|parsed| parsed.into_iter().map(|p| p.rule).collect())
+        parse_proxy_routes(&val)
     }
 
     #[test]
@@ -3430,46 +3427,14 @@ mod tests {
     }
 
     #[test]
-    fn parse_route_with_forward_config() {
+    fn a_route_that_carries_forward_fails_the_policy() {
         let json = r#"[{
             "match": "host.docker.internal:6443",
             "verdict": "allow", "transport": "direct",
-            "forward": {
-                "dialAddr": "host.docker.internal:6443",
-                "tlsServerName": "127.0.0.1",
-                "upstreamHostHeader": "127.0.0.1:6443",
-                "certPem": "test-cert",
-                "keyPem": "test-key",
-                "caPem": "test-ca"
-            }
+            "forward": { "dialAddr": "host.docker.internal:6443" }
         }]"#;
-        let val: serde_json::Value = serde_json::from_str(json).unwrap();
-        let parsed = parse_proxy_routes(&val).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert!(matches!(
-            &parsed[0].rule.matcher,
-            RouteMatcher::HostPort(h, 6443) if h == "host.docker.internal"
-        ));
-        assert_eq!(parsed[0].rule.verdict, Verdict::Allow);
-        assert_eq!(parsed[0].rule.transport, Transport::Direct);
-        let fwd = parsed[0]
-            .forward
-            .as_ref()
-            .expect("forward config should be present");
-        assert_eq!(fwd.dial_addr, "host.docker.internal:6443");
-        assert_eq!(fwd.tls_server_name, "127.0.0.1");
-        assert_eq!(fwd.upstream_host_header.as_deref(), Some("127.0.0.1:6443"));
-        assert_eq!(fwd.cert_pem, "test-cert");
-        assert_eq!(fwd.key_pem, "test-key");
-        assert_eq!(fwd.ca_pem.as_deref(), Some("test-ca"));
-    }
-
-    #[test]
-    fn parse_route_without_forward_has_none() {
-        let json = r#"[{"match": "api.example.com", "verdict": "allow", "transport": "direct"}]"#;
-        let val: serde_json::Value = serde_json::from_str(json).unwrap();
-        let parsed = parse_proxy_routes(&val).unwrap();
-        assert!(parsed[0].forward.is_none());
+        let err = parse_routes(json).expect_err("a removed forward route must fail the policy");
+        assert!(err.contains("forward routes were removed"), "{err}");
     }
 
     // --- scheme filter tests ---
@@ -3975,8 +3940,7 @@ mod tests {
             }
         ]"#;
         let val: serde_json::Value = serde_json::from_str(json).unwrap();
-        let parsed = parse_proxy_routes(&val).unwrap();
-        let routes: Vec<RouteRule> = parsed.into_iter().map(|p| p.rule).collect();
+        let routes = parse_proxy_routes(&val).unwrap();
 
         let matched = match find_matching_route(&routes, "api.github.com:443", Scheme::Https, None)
         {
@@ -3998,11 +3962,7 @@ mod tests {
 
     fn routes_from(json: &str) -> Vec<RouteRule> {
         let val: serde_json::Value = serde_json::from_str(json).unwrap();
-        parse_proxy_routes(&val)
-            .unwrap()
-            .into_iter()
-            .map(|p| p.rule)
-            .collect()
+        parse_proxy_routes(&val).unwrap()
     }
 
     fn caller(exe: &str, ancestors: &[&str]) -> crate::peer_process::PeerProcess {
@@ -4236,9 +4196,7 @@ mod tests {
                  "binaries": []}]"#,
         )
         .unwrap();
-        let err = parse_proxy_routes(&val)
-            .err()
-            .expect("empty binaries rejected");
+        let err = parse_proxy_routes(&val).expect_err("empty binaries rejected");
         assert!(err.contains("empty"), "unexpected error: {err}");
     }
 
@@ -4250,9 +4208,7 @@ mod tests {
                  "binaries": ["curl"]}]"#,
         )
         .unwrap();
-        let err = parse_proxy_routes(&val)
-            .err()
-            .expect("relative binaries rejected");
+        let err = parse_proxy_routes(&val).expect_err("relative binaries rejected");
         assert!(err.contains("absolute"), "unexpected error: {err}");
     }
 

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Utf8Bytes;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -1135,7 +1135,7 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
     /// Named rather than a tuple: `tcp` and `udp` are the same type, and a
     /// transposed pair would hand each protocol the other's rules silently.
     struct EgressTables {
-        http: Vec<crate::routing::ParsedRoute>,
+        http: Vec<crate::routing::RouteRule>,
         tcp: Vec<crate::routing::RouteRule>,
         udp: Vec<crate::routing::RouteRule>,
     }
@@ -1285,10 +1285,6 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
         }
     }
 
-    // Update routes, default verdict/transport, and forward configs from nested
-    // network policy. Routes with a `forward` field carry mTLS config inline —
-    // we parse PEM from the forward config and populate state.client_certs. If
-    // PEM parsing fails, the route verdict is overridden to Deny (fail-closed).
     // Clear all network policy and fail closed (deny via upstream). Shared by
     // every invalid-policy branch so they can't drift.
     let force_deny = || {
@@ -1300,7 +1296,6 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
                 ..Default::default()
             },
         );
-        state.client_certs.write().unwrap().clear();
     };
 
     // An llm block the proxy cannot enforce fails the whole policy closed. A
@@ -1319,53 +1314,10 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
         (Some(llm), Some(network)) => {
             match parse_egress_tables(&network) {
                 Ok(Some(EgressTables {
-                    http: parsed_routes,
+                    http: route_rules,
                     tcp: tcp_egress_rules,
                     udp: udp_egress_rules,
                 })) => {
-                    let mut route_rules = Vec::with_capacity(parsed_routes.len());
-                    let mut cert_map: HashMap<String, crate::proxy::ClientCertConfig> =
-                        HashMap::new();
-
-                    for mut parsed in parsed_routes {
-                        if let Some(fwd) = parsed.forward.take() {
-                            let key = match &parsed.rule.matcher {
-                                crate::routing::RouteMatcher::HostPort(h, p) => {
-                                    format!("{h}:{p}")
-                                }
-                                other => {
-                                    tracing::error!(
-                                        matcher = ?other,
-                                        "forward config on non-HostPort route; denying route"
-                                    );
-                                    parsed.rule.verdict = crate::routing::Verdict::Deny;
-                                    route_rules.push(parsed.rule);
-                                    continue;
-                                }
-                            };
-
-                            match parse_forward_certs(&fwd) {
-                                Ok(cc) => {
-                                    tracing::info!(
-                                        domain_port = %key,
-                                        dial_addr = %fwd.dial_addr,
-                                        tls_server_name = %fwd.tls_server_name,
-                                        "forward cert config parsed from route"
-                                    );
-                                    cert_map.insert(key, cc);
-                                }
-                                Err(e) => {
-                                    tracing::error!(
-                                        domain_port = %key,
-                                        "forward cert parse failed: {e}; denying route"
-                                    );
-                                    parsed.rule.verdict = crate::routing::Verdict::Deny;
-                                }
-                            }
-                        }
-                        route_rules.push(parsed.rule);
-                    }
-
                     // Resolve the default verdict/transport here so the whole
                     // policy — routes, defaults, and tcp rules — publishes in
                     // one atomic swap below.
@@ -1377,13 +1329,10 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
                         route_count = route_rules.len(),
                         tcp_egress_count = tcp_egress_rules.len(),
                         udp_egress_count = udp_egress_rules.len(),
-                        client_cert_count = cert_map.len(),
-                        client_cert_keys = ?cert_map.keys().collect::<Vec<_>>(),
                         verdict = ?default_verdict,
                         transport = ?default_transport,
-                        "proxy routes, raw egress, defaults, and forward certs updated from policy"
+                        "proxy routes, raw egress, and defaults updated from policy"
                     );
-                    *state.client_certs.write().unwrap() = cert_map;
                     // Publish routes, defaults, and the ordered raw egress
                     // rules, clear the previous policy's pins, and bump the
                     // generation in one atomic swap, so no connection, datagram,
@@ -1428,7 +1377,6 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
                     ..Default::default()
                 },
             );
-            state.client_certs.write().unwrap().clear();
         }
     }
 
@@ -1451,7 +1399,6 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
     // Initialize ephemeral CA on first policy. Needed for:
     // - MITM credential injection on proxied connections
     // - TLS termination on Lens Sandbox-routed tunnels (upstream K8s services speak HTTP)
-    // - Client certificate forwarding
     state
         .ephemeral_ca
         .get_or_init(|| match crate::ca::EphemeralCa::new() {
@@ -1685,43 +1632,6 @@ pub async fn apply_local_policy(
             HashMap::new()
         }
     }
-}
-
-/// Parse PEM-encoded certs and key from a raw forward config into a `ClientCertConfig`.
-fn parse_forward_certs(
-    fwd: &crate::policy_schema::ForwardConfig,
-) -> Result<crate::proxy::ClientCertConfig, String> {
-    // Parse client cert chain
-    let cert_chain: Vec<rustls::pki_types::CertificateDer<'static>> =
-        CertificateDer::pem_slice_iter(fwd.cert_pem.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("failed to parse cert_pem: {e}"))?;
-    if cert_chain.is_empty() {
-        return Err("no certificates found in cert_pem".to_string());
-    }
-
-    // Parse private key
-    let private_key = PrivateKeyDer::from_pem_slice(fwd.key_pem.as_bytes())
-        .map_err(|e| format!("failed to parse key_pem: {e}"))?;
-
-    // Parse CA certs (optional)
-    let ca_certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-        if let Some(ca_pem) = &fwd.ca_pem {
-            CertificateDer::pem_slice_iter(ca_pem.as_bytes())
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("failed to parse ca_pem: {e}"))?
-        } else {
-            Vec::new()
-        };
-
-    Ok(crate::proxy::ClientCertConfig {
-        cert_chain,
-        private_key,
-        ca_certs,
-        dial_addr: fwd.dial_addr.clone(),
-        tls_server_name: fwd.tls_server_name.clone(),
-        upstream_host_header: fwd.upstream_host_header.clone(),
-    })
 }
 
 #[cfg(test)]
@@ -3987,165 +3897,6 @@ mod tests {
         );
     }
 
-    // Policy with valid forward cert config populates client_certs and ephemeral CA
-    #[tokio::test]
-    async fn policy_valid_forward_cert_populates_state() {
-        let (listener, addr) = bind_server().await;
-        let (_proxy_server, state) = crate::proxy::ProxyServer::new_trusting_nowhere(
-            "127.0.0.1:0".parse().unwrap(),
-            "127.0.0.1:0".parse().unwrap(),
-            "127.0.0.1:0".parse().unwrap(),
-            Vec::new(),
-        );
-
-        // Generate test cert/key PEM using rcgen
-        let cert = rcgen::generate_simple_self_signed(vec!["test".to_string()]).unwrap();
-        let cert_pem = cert.cert.pem();
-        let key_pem = cert.signing_key.serialize_pem();
-
-        tokio::spawn(async move {
-            let (stream, _peer) = listener.accept().await.unwrap();
-            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let (mut write, _read) = ws.split();
-
-            let policy = serde_json::json!({
-                "type": "policy",
-                "network": {
-                    "allowedRoutes": [
-                        {
-                            "match": "host.docker.internal:6443",
-                            "verdict": "allow",
-                            "transport": "direct",
-                            "forward": {
-                                "dialAddr": "host.docker.internal:6443",
-                                "tlsServerName": "127.0.0.1",
-                                "upstreamHostHeader": "127.0.0.1:6443",
-                                "certPem": cert_pem,
-                                "keyPem": key_pem
-                            }
-                        }
-                    ],
-                    "defaultVerdict": "deny",
-                    "defaultTransport": "upstream"
-                }
-            });
-            write
-                .send(Message::Text(policy.to_string().into()))
-                .await
-                .unwrap();
-
-            write.send(Message::Close(None)).await.ok();
-        });
-
-        let (ws_url, token) = make_config(addr);
-        let last_activity = Arc::new(Mutex::new(Instant::now()));
-        let session = TestDispatcher.new_session();
-        let proxy_state = Some(state.clone());
-
-        connect_and_run(
-            &ws_url,
-            &token,
-            &last_activity,
-            &proxy_state,
-            &PlacedFiles::default(),
-            session,
-        )
-        .await;
-
-        // Client certs should be populated
-        let certs = state.client_certs.read().unwrap();
-        assert_eq!(certs.len(), 1, "expected 1 client cert entry");
-        assert!(
-            certs.contains_key("host.docker.internal:6443"),
-            "expected cert keyed by host.docker.internal:6443, got keys: {:?}",
-            certs.keys().collect::<Vec<_>>()
-        );
-
-        // Ephemeral CA should be initialized
-        assert!(
-            state.ephemeral_ca.get().is_some(),
-            "ephemeral CA should be initialized when forward certs exist"
-        );
-
-        // Route should still be allow-via-direct (not Deny)
-        let policy = state.policy.read().unwrap();
-        let routes = &policy.routes;
-        assert_eq!(
-            crate::routing::match_route(
-                routes,
-                "host.docker.internal:6443",
-                crate::routing::Scheme::Https,
-                crate::routing::Verdict::Deny,
-                crate::routing::Transport::Upstream,
-            ),
-            crate::routing::MatchedRoute {
-                verdict: crate::routing::Verdict::Allow,
-                transport: crate::routing::Transport::Direct,
-                tls_terminate: false,
-            },
-            "route should remain allow-via-direct for valid forward cert"
-        );
-    }
-
-    // apply_local_policy with forward config populates client_certs (standalone path)
-    #[tokio::test]
-    async fn apply_local_policy_forward_cert_populates_state() {
-        let (_proxy_server, state) = crate::proxy::ProxyServer::new_trusting_nowhere(
-            "127.0.0.1:0".parse().unwrap(),
-            "127.0.0.1:0".parse().unwrap(),
-            "127.0.0.1:0".parse().unwrap(),
-            Vec::new(),
-        );
-        let proxy_state = Some(state.clone());
-
-        let cert = rcgen::generate_simple_self_signed(vec!["test".to_string()]).unwrap();
-        let cert_pem = cert.cert.pem();
-        let key_pem = cert.signing_key.serialize_pem();
-
-        let policy_json = serde_json::json!({
-            "network": {
-                "allowedRoutes": [
-                    {
-                        "match": "host.docker.internal:6443",
-                        "verdict": "allow",
-                        "transport": "direct",
-                        "forward": {
-                            "dialAddr": "host.docker.internal:6443",
-                            "tlsServerName": "127.0.0.1",
-                            "certPem": cert_pem,
-                            "keyPem": key_pem
-                        }
-                    }
-                ],
-                "defaultVerdict": "deny",
-                "defaultTransport": "upstream"
-            }
-        });
-
-        apply_local_policy(
-            &policy_json.to_string(),
-            &proxy_state,
-            &PlacedFiles::default(),
-        )
-        .await;
-
-        let certs = state.client_certs.read().unwrap();
-        assert_eq!(
-            certs.len(),
-            1,
-            "expected 1 client cert entry from apply_local_policy"
-        );
-        assert!(
-            certs.contains_key("host.docker.internal:6443"),
-            "expected cert keyed by host.docker.internal:6443, got keys: {:?}",
-            certs.keys().collect::<Vec<_>>()
-        );
-        assert!(
-            state.ephemeral_ca.get().is_some(),
-            "ephemeral CA should be initialized"
-        );
-    }
-
     #[tokio::test]
     async fn egress_tcp_populates_tcp_egress_list() {
         let (_proxy_server, state) = crate::proxy::ProxyServer::new_trusting_nowhere(
@@ -4644,73 +4395,6 @@ mod tests {
         ));
     }
 
-    // Test with the exact JSON the Go CLI produces for a real k3s kubeconfig.
-    // Uses RSA PKCS#1 key format ("RSA PRIVATE KEY") which is what k3s generates.
-    // This is the end-to-end standalone path test.
-    #[tokio::test]
-    async fn apply_local_policy_real_kube_json_populates_state() {
-        let (_proxy_server, state) = crate::proxy::ProxyServer::new_trusting_nowhere(
-            "127.0.0.1:0".parse().unwrap(),
-            "127.0.0.1:0".parse().unwrap(),
-            "127.0.0.1:0".parse().unwrap(),
-            Vec::new(),
-        );
-        let proxy_state = Some(state.clone());
-
-        // Generate self-signed cert for testing (EC key — rcgen can't do RSA without extra features)
-        let cert = rcgen::generate_simple_self_signed(vec!["test".to_string()]).unwrap();
-        let cert_pem = cert.cert.pem();
-        let key_pem = cert.signing_key.serialize_pem();
-
-        // Simulate the exact structure the Go CLI writes to the Docker volume
-        let policy_json = format!(
-            r#"{{"network":{{"allowedRoutes":[{{"match":"host.docker.internal:6443","verdict":"allow","transport":"direct","forward":{{"dialAddr":"host.docker.internal:6443","tlsServerName":"127.0.0.1","upstreamHostHeader":"127.0.0.1:6443","certPem":{},"keyPem":{}}}}}],"defaultVerdict":"deny","defaultTransport":"upstream"}},"env":{{"KUBECONFIG":"/tmp/kubeconfig"}},"files":[{{"path":"/tmp/kubeconfig","content":"apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    server: https://host.docker.internal:6443\n  name: sandbox\n","mode":420}}]}}"#,
-            serde_json::to_string(&cert_pem).unwrap(),
-            serde_json::to_string(&key_pem).unwrap(),
-        );
-
-        let env = apply_local_policy(&policy_json, &proxy_state, &PlacedFiles::default()).await;
-
-        // Verify env vars from policy
-        assert_eq!(
-            env.get("KUBECONFIG").map(String::as_str),
-            Some("/tmp/kubeconfig")
-        );
-
-        // Verify client certs populated
-        let certs = state.client_certs.read().unwrap();
-        assert_eq!(certs.len(), 1, "expected 1 client cert entry");
-        assert!(
-            certs.contains_key("host.docker.internal:6443"),
-            "cert should be keyed by host.docker.internal:6443, got: {:?}",
-            certs.keys().collect::<Vec<_>>()
-        );
-
-        // Verify ephemeral CA initialized
-        assert!(
-            state.ephemeral_ca.get().is_some(),
-            "ephemeral CA should be initialized"
-        );
-
-        // Verify route is allow-via-direct (not overridden to Deny)
-        let policy = state.policy.read().unwrap();
-        let routes = &policy.routes;
-        assert_eq!(
-            crate::routing::match_route(
-                routes,
-                "host.docker.internal:6443",
-                crate::routing::Scheme::Https,
-                crate::routing::Verdict::Deny,
-                crate::routing::Transport::Upstream,
-            ),
-            crate::routing::MatchedRoute {
-                verdict: crate::routing::Verdict::Allow,
-                transport: crate::routing::Transport::Direct,
-                tls_terminate: false,
-            }
-        );
-    }
-
     // Malformed allowedRoutes forces defaultVerdict to Deny (fail-closed)
     #[tokio::test]
     async fn policy_invalid_routes_forces_deny_default() {
@@ -4766,170 +4450,39 @@ mod tests {
         );
     }
 
-    // forward on a non-HostPort route is denied (fail-closed)
     #[tokio::test]
-    async fn policy_forward_on_domain_route_is_denied() {
-        let (listener, addr) = bind_server().await;
+    async fn a_policy_with_a_forward_route_fails_closed() {
         let (_proxy_server, state) = crate::proxy::ProxyServer::new_trusting_nowhere(
             "127.0.0.1:0".parse().unwrap(),
             "127.0.0.1:0".parse().unwrap(),
             "127.0.0.1:0".parse().unwrap(),
             Vec::new(),
         );
-
-        tokio::spawn(async move {
-            let (stream, _peer) = listener.accept().await.unwrap();
-            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let (mut write, _read) = ws.split();
-
-            // forward on a domain (not host:port) route — invalid
-            let policy = serde_json::json!({
-                "type": "policy",
-                "network": {
-                    "allowedRoutes": [
-                        {
-                            "match": "example.com",
-                            "verdict": "allow",
-                            "transport": "direct",
-                            "forward": {
-                                "dialAddr": "example.com:443",
-                                "tlsServerName": "example.com",
-                                "certPem": "not-valid",
-                                "keyPem": "not-valid"
-                            }
-                        }
-                    ],
-                    "defaultVerdict": "deny",
-                    "defaultTransport": "upstream"
-                }
-            });
-            write
-                .send(Message::Text(policy.to_string().into()))
-                .await
-                .unwrap();
-            write.send(Message::Close(None)).await.ok();
+        let policy_json = serde_json::json!({
+            "network": {
+                "egress": {
+                    "http": [{
+                        "match": "host.docker.internal:6443",
+                        "verdict": "allow",
+                        "transport": "direct",
+                        "forward": { "dialAddr": "host.docker.internal:6443" }
+                    }]
+                },
+                "defaultVerdict": "allow",
+                "defaultTransport": "direct"
+            }
         });
 
-        let (ws_url, token) = make_config(addr);
-        let last_activity = Arc::new(Mutex::new(Instant::now()));
-        let session = TestDispatcher.new_session();
-        let proxy_state = Some(state.clone());
-
-        connect_and_run(
-            &ws_url,
-            &token,
-            &last_activity,
-            &proxy_state,
+        apply_local_policy(
+            &policy_json.to_string(),
+            &Some(state.clone()),
             &PlacedFiles::default(),
-            session,
         )
         .await;
 
-        // The domain route with forward should be denied, not allow
         let policy = state.policy.read().unwrap();
-        let routes = &policy.routes;
-        assert_eq!(
-            crate::routing::match_route(
-                routes,
-                "example.com:443",
-                crate::routing::Scheme::Https,
-                crate::routing::Verdict::Deny,
-                crate::routing::Transport::Upstream,
-            ),
-            crate::routing::MatchedRoute {
-                verdict: crate::routing::Verdict::Deny,
-                transport: crate::routing::Transport::Direct,
-                tls_terminate: false,
-            },
-            "forward on non-HostPort route should be denied"
-        );
-    }
-
-    // Policy with malformed client cert adds Deny route (fail-closed)
-    #[tokio::test]
-    async fn policy_malformed_client_cert_adds_deny_route() {
-        let (listener, addr) = bind_server().await;
-        let (_proxy_server, state) = crate::proxy::ProxyServer::new_trusting_nowhere(
-            "127.0.0.1:0".parse().unwrap(),
-            "127.0.0.1:0".parse().unwrap(),
-            "127.0.0.1:0".parse().unwrap(),
-            Vec::new(),
-        );
-
-        tokio::spawn(async move {
-            let (stream, _peer) = listener.accept().await.unwrap();
-            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-            let (mut write, _read) = ws.split();
-
-            let policy = serde_json::json!({
-                "type": "policy",
-                "network": {
-                    "allowedRoutes": [
-                        {
-                            "match": "host.docker.internal:6443",
-                            "verdict": "allow",
-                            "transport": "direct",
-                            "forward": {
-                                "dialAddr": "host.docker.internal:6443",
-                                "tlsServerName": "127.0.0.1",
-                                "certPem": "not-valid-pem",
-                                "keyPem": "not-valid-pem"
-                            }
-                        }
-                    ],
-                    "defaultVerdict": "deny",
-                    "defaultTransport": "upstream"
-                }
-            });
-            write
-                .send(Message::Text(policy.to_string().into()))
-                .await
-                .unwrap();
-
-            write.send(Message::Close(None)).await.ok();
-        });
-
-        let (ws_url, token) = make_config(addr);
-        let last_activity = Arc::new(Mutex::new(Instant::now()));
-        let session = TestDispatcher.new_session();
-        let proxy_state = Some(state.clone());
-
-        connect_and_run(
-            &ws_url,
-            &token,
-            &last_activity,
-            &proxy_state,
-            &PlacedFiles::default(),
-            session,
-        )
-        .await;
-
-        // The malformed cert should have overridden the route verdict to Deny
-        let policy = state.policy.read().unwrap();
-        let routes = &policy.routes;
-        assert!(
-            !routes.is_empty(),
-            "should have at least the deny override route"
-        );
-        assert_eq!(
-            crate::routing::match_route(
-                routes,
-                "host.docker.internal:6443",
-                crate::routing::Scheme::Https,
-                crate::routing::Verdict::Deny,
-                crate::routing::Transport::Upstream,
-            ),
-            crate::routing::MatchedRoute {
-                verdict: crate::routing::Verdict::Deny,
-                transport: crate::routing::Transport::Direct,
-                tls_terminate: false,
-            },
-            "malformed client cert route should be denied, not allowed"
-        );
-
-        // No client certs should have been stored
-        let certs = state.client_certs.read().unwrap();
-        assert!(certs.is_empty(), "no valid client certs should be stored");
+        assert!(policy.routes.is_empty());
+        assert_eq!(policy.default_verdict, crate::routing::Verdict::Deny);
     }
 
     // Disconnect while a long-running exec is in flight must not block reconnect.

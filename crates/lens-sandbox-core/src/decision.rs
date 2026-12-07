@@ -400,11 +400,7 @@ mod tests {
 
     fn policy(routes: Value) -> NetworkPolicy {
         NetworkPolicy {
-            routes: crate::routing::parse_proxy_routes(&routes)
-                .expect("the routes load")
-                .into_iter()
-                .map(|parsed| parsed.rule)
-                .collect(),
+            routes: crate::routing::parse_proxy_routes(&routes).expect("the routes load"),
             default_verdict: Verdict::Deny,
             ..NetworkPolicy::default()
         }

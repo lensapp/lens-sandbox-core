@@ -147,11 +147,8 @@ fn openai_answer(body: &str) -> String {
 
 /// Publish an egress table and an `llm` block as one policy.
 fn install_policy(state: &Arc<crate::proxy::ProxyState>, routes: &str, llm: &str) {
-    let routes = crate::routing::parse_proxy_routes(&serde_json::from_str(routes).unwrap())
-        .unwrap()
-        .into_iter()
-        .map(|parsed| parsed.rule)
-        .collect();
+    let routes =
+        crate::routing::parse_proxy_routes(&serde_json::from_str(routes).unwrap()).unwrap();
     let llm = crate::llm::LlmRouting::from_policy(&serde_json::from_str(llm).unwrap()).unwrap();
     crate::proxy::apply_network_policy(
         state,
@@ -303,8 +300,7 @@ async fn run_on(
 
     let acceptor = TlsAcceptor::from(build_ephemeral_server_config(&ca, FRONT_HOST).unwrap());
     let tls_client_stream = acceptor.accept(client_stream).await.unwrap();
-    let result =
-        mitm_inject_after_accept(tls_client_stream, FRONT_HOST, &ctx, is_tunnel, None).await;
+    let result = mitm_inject_after_accept(tls_client_stream, FRONT_HOST, &ctx, is_tunnel).await;
 
     let drain = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>| {
         let mut events = Vec::new();
@@ -328,15 +324,10 @@ async fn run_on(
         }
     };
 
-    let mut tls_upstream = connect_upstream_tls(
-        upstream_stream,
-        BACKEND_HOST,
-        Some(ca_root_store(&ca)),
-        None,
-        &[],
-    )
-    .await
-    .unwrap();
+    let mut tls_upstream =
+        connect_upstream_tls(upstream_stream, BACKEND_HOST, Some(ca_root_store(&ca)), &[])
+            .await
+            .unwrap();
     write_request_head_and_body(&mut tls_upstream, &modified, &meta)
         .await
         .unwrap();

@@ -201,20 +201,6 @@ pub(crate) async fn connect_tcp_egress_within(
     dial_admitted(egress, resolved, admits).await
 }
 
-/// [`connect_tcp_egress_where`] without the SSRF floor, for an address the
-/// server names and the workload cannot influence. The resolve has
-/// `resolve_limit` to answer.
-pub(crate) async fn connect_tcp_resolve_where(
-    resolve_limit: std::time::Duration,
-    egress: &dyn Egress,
-    host: &str,
-    port: u16,
-    admits: impl FnOnce(IpAddr) -> bool + Send,
-) -> io::Result<TcpStream> {
-    let resolved = resolve_within(resolve_limit, egress, host, port).await?;
-    dial_admitted(egress, resolved, admits).await
-}
-
 async fn dial_admitted(
     egress: &dyn Egress,
     resolved: SocketAddr,

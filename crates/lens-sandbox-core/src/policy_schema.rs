@@ -415,6 +415,11 @@ pub enum Scheme {
     Https,
 }
 
+/// Whether a removed field is set, without keeping what it held.
+fn removed_field<'de, D: Deserializer<'de>>(d: D) -> Result<Option<()>, D::Error> {
+    Option::<serde::de::IgnoredAny>::deserialize(d).map(|v| v.map(|_| ()))
+}
+
 /// A single first-match-wins route rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
@@ -444,10 +449,11 @@ pub struct RouteRule {
     #[schemars(extend("default" = false))]
     pub tls_terminate: bool,
 
-    /// Forwarding config for tunnel-routed connections (mTLS bridge).
-    /// Server-injected — not set in user-defined policies.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forward: Option<ForwardConfig>,
+    /// Forward routes were removed. A route that still sets `forward` fails
+    /// the policy closed rather than become a plain route to its host.
+    #[serde(default, skip_serializing, deserialize_with = "removed_field")]
+    #[schemars(skip)]
+    pub forward: Option<()>,
 
     /// HTTP-level rules, one line each. On an `allow` or `ask` rule, only the
     /// requests a line covers are admitted (deny-by-default); absent or empty,
@@ -972,31 +978,6 @@ impl std::fmt::Display for GraphqlOperationType {
     }
 }
 
-/// TLS bridge forwarding config for tunnel-routed connections.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase")]
-pub struct ForwardConfig {
-    /// Address to dial through the tunnel.
-    pub dial_addr: String,
-
-    /// TLS server name for upstream verification.
-    pub tls_server_name: String,
-
-    /// Host header to send to upstream (for path-based gateways).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream_host_header: Option<String>,
-
-    /// Client certificate PEM.
-    pub cert_pem: String,
-
-    /// Client private key PEM.
-    pub key_pem: String,
-
-    /// CA certificate PEM for upstream verification.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ca_pem: Option<String>,
-}
-
 /// A credential delivered to the sandbox. The credential shape is uniform
 /// — what differs is HOW each of its [`injections`](Self::injections) is
 /// applied at the MITM (see [`CredentialInjection`]).
@@ -1281,20 +1262,6 @@ impl std::fmt::Debug for CredentialInjection {
                 .field("expires_in", expires_in)
                 .finish(),
         }
-    }
-}
-
-/// The client key never renders, so a log of a route cannot leak it.
-impl std::fmt::Debug for ForwardConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ForwardConfig")
-            .field("dial_addr", &self.dial_addr)
-            .field("tls_server_name", &self.tls_server_name)
-            .field("upstream_host_header", &self.upstream_host_header)
-            .field("cert_pem", &self.cert_pem)
-            .field("key_pem", &crate::protocol::Redacted)
-            .field("ca_pem", &self.ca_pem)
-            .finish()
     }
 }
 
@@ -1628,17 +1595,15 @@ mod tests {
                 rules: vec![],
             }],
         };
-        let forward = ForwardConfig {
-            dial_addr: "10.0.0.1:443".into(),
-            tls_server_name: "svc".into(),
-            upstream_host_header: None,
-            cert_pem: "CERT".into(),
-            key_pem: "sk-live".into(),
-            ca_pem: None,
-        };
-        for shown in [format!("{credential:?}"), format!("{forward:?}")] {
-            assert!(!shown.contains("sk-live"), "{shown}");
-        }
+        let shown = format!("{credential:?}");
+        assert!(!shown.contains("sk-live"), "{shown}");
+
+        let route: RouteRule = serde_json::from_str(
+            r#"{"match":"k8s.example:6443","verdict":"allow","transport":"direct","forward":{"keyPem":"sk-live"}}"#,
+        )
+        .unwrap();
+        let shown = format!("{route:?}");
+        assert!(!shown.contains("sk-live"), "{shown}");
     }
 
     #[test]
