@@ -7,9 +7,20 @@ use crate::policy_schema::{Credential, LlmPolicy, NetworkPolicy, PackageGatePoli
 
 /// The protocol date this sandbox binary was built against (YYYY-MM-DD, zero-padded).
 /// Must be >= SANDBOX_MIN_PROTOCOL_DATE in packages/lens-sandbox/src/infra/sandbox-provisioner/types.ts.
-/// Bump to today's date in the same commit as any change to `policy_schema.rs`
-/// or the wire types in this file — an older sandbox must not accept a policy it
-/// cannot enforce.
+/// A branch that changes `policy_schema.rs` or the wire types in this file
+/// moves this date in its first such commit — an older sandbox must not accept
+/// a policy it cannot enforce. Later such commits on the branch keep the date:
+/// the changes of one branch merge together, and only a date on `main` is a
+/// version.
+///
+/// The new date is later than the date on `main`: today's date, or the day
+/// after the date on `main` when `main` already holds today or a later date. If
+/// `main` gets a protocol change before the branch merges, rebase and move the
+/// date again.
+///
+/// The date is an ordered version, not a calendar date: nothing compares it
+/// with the clock, so it can be ahead of today. Keep the YYYY-MM-DD format: a
+/// sandbox takes a `minProtocolDate` in any other format as compatible.
 pub const SANDBOX_PROTOCOL_DATE: &str = "2026-12-08";
 
 /// A file to write before executing a command.
