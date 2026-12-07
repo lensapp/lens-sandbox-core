@@ -11600,14 +11600,15 @@ pub(crate) mod tests {
         body: &'static str,
     ) -> (
         SandboxUpstream,
-        rustls::pki_types::CertificateDer<'static>,
+        Vec<rustls::pki_types::CertificateDer<'static>>,
         tokio::task::JoinHandle<(String, String)>,
     ) {
         use rustls::pki_types::pem::PemObject;
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let origin_ca = crate::ca::EphemeralCa::new().unwrap();
-        let origin_ca_cert =
-            rustls::pki_types::CertificateDer::from_pem_slice(origin_ca.ca_cert_pem().as_bytes())
+        let origin_ca_certs =
+            rustls::pki_types::CertificateDer::pem_slice_iter(origin_ca.ca_cert_pem().as_bytes())
+                .collect::<Result<Vec<_>, _>>()
                 .unwrap();
         let acceptor = tokio_rustls::TlsAcceptor::from(
             crate::mitm::build_ephemeral_server_config(&origin_ca, hostname).unwrap(),
@@ -11645,19 +11646,19 @@ pub(crate) mod tests {
             tls: false,
             plain_http: UpstreamPlainHttp::Tunnel,
         };
-        (upstream, origin_ca_cert, origin)
+        (upstream, origin_ca_certs, origin)
     }
 
     #[tokio::test]
     async fn an_approved_absolute_https_request_reaches_the_origin_over_tls() {
         let (state, mut rx) = test_state();
         install_v1_route(&state, Verdict::Ask, Transport::Upstream);
-        let (upstream, origin_ca_cert, origin) =
+        let (upstream, origin_ca_certs, origin) =
             tls_origin_behind_a_tunnel("api.example.test", "served-over-tls").await;
         *state.upstream.lock().await = Some(upstream);
         // The origin's CA is trusted by this proxy alone, and its certificate is
         // still checked against the host the request named.
-        *state.extra_ca_certs.write().unwrap() = vec![origin_ca_cert];
+        *state.extra_ca_certs.write().unwrap() = origin_ca_certs;
 
         let (mut client, server) = socket_pair().await;
         let _handler = https_forward(

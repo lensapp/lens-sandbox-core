@@ -5,7 +5,6 @@ use rustls::ServerConfig;
 use rustls::pki_types::ServerName;
 #[cfg(test)]
 use rustls::pki_types::pem::PemObject;
-use rustls::server::ClientHello;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -583,12 +582,12 @@ pub fn build_ephemeral_server_config(
     ca: &EphemeralCa,
     target_host: &str,
 ) -> Result<Arc<ServerConfig>, Box<dyn std::error::Error + Send + Sync>> {
-    let certified_key = ca
-        .certified_key_for_domain(target_host)
+    let keys = ca
+        .certified_keys_for_domain(target_host)
         .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.to_string().into() })?;
     let mut server_config = crate::tls::server_config()?
         .with_no_client_auth()
-        .with_cert_resolver(Arc::new(SingleCertResolver(certified_key)));
+        .with_cert_resolver(Arc::new(keys));
     server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(server_config))
 }
@@ -2604,16 +2603,6 @@ pub(crate) fn rewrite_uri_placeholders(head: &str, placeholders: &[(String, Stri
     format!("{rewritten}{rest}")
 }
 
-/// A rustls cert resolver that always returns the same certified key.
-#[derive(Debug)]
-pub(crate) struct SingleCertResolver(pub(crate) Arc<rustls::sign::CertifiedKey>);
-
-impl rustls::server::ResolvesServerCert for SingleCertResolver {
-    fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
-        Some(self.0.clone())
-    }
-}
-
 /// Connect a fresh TLS session to `target_host` over the given TCP stream.
 /// Exposes [`connect_upstream_tls`] to sibling modules so the raw `https://`
 /// passthrough can reuse the same proxy CA trust chain.
@@ -3206,10 +3195,10 @@ mod tests {
 
     /// Build a TLS server config using a cert from the ephemeral CA for the given hostname.
     fn test_tls_server_config(ca: &EphemeralCa, hostname: &str) -> Arc<rustls::ServerConfig> {
-        let certified_key = ca.certified_key_for_domain(hostname).unwrap();
+        let keys = ca.certified_keys_for_domain(hostname).unwrap();
         let mut config = rustls::ServerConfig::builder()
             .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SingleCertResolver(certified_key)));
+            .with_cert_resolver(Arc::new(keys));
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Arc::new(config)
     }

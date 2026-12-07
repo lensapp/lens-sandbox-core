@@ -8,6 +8,8 @@ use lens_sandbox_core::channel::{
     self, ChannelTls,
     boundary::isolation_boundary_server::{IsolationBoundary, IsolationBoundaryServer},
 };
+use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs::{self, cipher_suite};
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::transport::server::TcpIncoming;
 
@@ -40,6 +42,19 @@ fn bind_unix(path: &Path) -> io::Result<UnixListenerStream> {
     Ok(UnixListenerStream::new(tokio::net::UnixListener::bind(
         path,
     )?))
+}
+
+/// tonic builds the channel's server from the process default, so `main`
+/// installs this. Both ends of the channel are ours, so it takes only the
+/// 256-bit ciphers of TLS 1.3, which every rustls supervisor offers.
+pub fn channel_provider() -> CryptoProvider {
+    CryptoProvider {
+        cipher_suites: vec![
+            cipher_suite::TLS13_AES_256_GCM_SHA384,
+            cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
+        ],
+        ..aws_lc_rs::default_provider()
+    }
 }
 
 /// Returns only with the reason the listener stopped.
@@ -78,6 +93,7 @@ pub(crate) fn read_tls(dir: &Path) -> io::Result<ChannelTls> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use bytes::Bytes;
     use hyper_util::rt::TokioIo;
     use lens_sandbox_core::channel::boundary::isolation_boundary_client::IsolationBoundaryClient;
@@ -86,6 +102,23 @@ mod tests {
     use tokio_stream::Stream;
     use tonic::transport::Endpoint;
     use tonic::{Request, Response, Status, Streaming};
+
+    #[test]
+    fn the_channel_takes_only_256_bit_ciphers_and_keeps_the_hybrid_key_exchange() {
+        let provider = channel_provider();
+        let suites: Vec<_> = provider.cipher_suites.iter().map(|s| s.suite()).collect();
+        assert_eq!(
+            suites,
+            [
+                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
+                rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
+            ]
+        );
+        assert_eq!(
+            provider.kx_groups[0].name(),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
 
     type ChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, Status>> + Send>>;
 
@@ -119,15 +152,15 @@ mod tests {
     }
 
     fn test_pki() -> TestPki {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let _ = channel_provider().install_default();
         let ca_key = rcgen::KeyPair::generate().unwrap();
         let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca = ca_params.self_signed(&ca_key).unwrap();
+        let ca = rcgen::CertifiedIssuer::self_signed(ca_params, ca_key).unwrap();
         let leaf = |name: String| {
             let key = rcgen::KeyPair::generate().unwrap();
             let params = rcgen::CertificateParams::new(vec![name]).unwrap();
-            let cert = params.signed_by(&key, &ca, &ca_key).unwrap();
+            let cert = params.signed_by(&key, &ca).unwrap();
             ChannelTls {
                 ca: ca.pem().into_bytes(),
                 cert: cert.pem().into_bytes(),
