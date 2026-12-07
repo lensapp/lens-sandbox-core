@@ -321,6 +321,7 @@ pub struct ProxyState {
     /// The product a block response names, if the embedder named one (see
     /// [`Self::set_block_label`]); unset, the response is product-neutral.
     block_label: std::sync::OnceLock<String>,
+    deny_is_whole_host: std::sync::atomic::AtomicBool,
     /// Where this proxy's CAs are installed for the workload to trust: the
     /// system trust store in the guest, nowhere in unit tests and on a host.
     pub(crate) trust_store: Arc<crate::ca::TrustStore>,
@@ -423,6 +424,17 @@ impl ProxyState {
         self.block_label
             .set(label.to_string())
             .map_err(|_| "the block label is already set".to_string())
+    }
+
+    /// Every `deny` route of a JSON policy read after this, received or local, ignores its `rules` and is a plain deny route.
+    pub fn set_deny_is_whole_host(&self, on: bool) {
+        self.deny_is_whole_host
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn deny_is_whole_host(&self) -> bool {
+        self.deny_is_whole_host
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Replace the list of known-malicious packages the package gate refuses.
@@ -924,6 +936,7 @@ impl ProxyState {
                 .collect(),
             gate_resolved_hosts: RwLock::new(HashSet::new()),
             block_label: std::sync::OnceLock::new(),
+            deny_is_whole_host: std::sync::atomic::AtomicBool::new(false),
             trust_store,
         })
     }

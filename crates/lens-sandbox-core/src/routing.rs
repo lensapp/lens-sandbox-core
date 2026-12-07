@@ -51,11 +51,42 @@ pub enum RouteMatcher {
 
 /// Parse a JSON array of route rules (used by the `policy` message handler).
 pub fn parse_proxy_routes(json: &serde_json::Value) -> Result<Vec<RouteRule>, String> {
+    parse_routes_with(json, false)
+}
+
+/// A `deny` route loses its `rules` and a `refused-call` refusal before they are read.
+fn drop_refused_calls_of_deny(route: &mut serde_json::Value) {
+    let Some(route) = route.as_object_mut() else {
+        return;
+    };
+    if route.get("verdict").and_then(|v| v.as_str()) != Some("deny") {
+        return;
+    }
+    route.remove("rules");
+    if route
+        .get("refusal")
+        .and_then(|r| r.get("reason"))
+        .and_then(|r| r.as_str())
+        == Some("refused-call")
+    {
+        route.remove("refusal");
+    }
+}
+
+/// [`parse_proxy_routes`]; with `deny_is_whole_host`, every `deny` route drops its `rules` and a `refused-call` refusal and is a plain deny route.
+pub(crate) fn parse_routes_with(
+    json: &serde_json::Value,
+    deny_is_whole_host: bool,
+) -> Result<Vec<RouteRule>, String> {
     let arr = json.as_array().ok_or("proxyRoutes must be an array")?;
     arr.iter()
         .map(|v| {
+            let mut v = v.clone();
+            if deny_is_whole_host {
+                drop_refused_calls_of_deny(&mut v);
+            }
             let raw: crate::policy_schema::RouteRule =
-                serde_json::from_value(v.clone()).map_err(|e| format!("invalid route: {e}"))?;
+                serde_json::from_value(v).map_err(|e| format!("invalid route: {e}"))?;
             raw.try_into()
         })
         .collect()
