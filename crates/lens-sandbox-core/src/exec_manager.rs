@@ -1,16 +1,16 @@
-//! Registry of running exec children, shared across WS sessions.
+//! Registry of running execs, shared across WS sessions. An
+//! `ExecBackend` runs each one (see `exec_backend`).
 //!
 //! Lifetime is the dispatcher / sandbox process — a WS reconnect doesn't
 //! recreate the manager, so execs survive WS disruption. The forwarder
 //! task per exec also persists past dest loss (see "Output path"
 //! below), and `exec_reattach` rebinds them to a fresh WS dest.
 //!
-//! Two attach modes: piped (separate stdout/stderr) and PTY (merged via
-//! the slave's stdio, single `exec_stdout` stream, resize through ioctl
-//! on the master fd).
+//! Two attach modes: piped (separate stdout/stderr) and tty (one
+//! `exec_stdout` stream, resizable).
 //!
 //! Output path: each exec gets a forwarder task that owns the WS dest
-//! and a scrollback ring buffer. Pipe readers (and run_controller for
+//! and a scrollback ring buffer. The output pump (and run_controller for
 //! exec_exit / exec_error) emit `ForwarderEvent`s; the forwarder
 //! serializes them and writes to its current dest. On dest loss
 //! (WS close) the dest goes to `None` and the forwarder keeps
@@ -35,32 +35,31 @@
 //! Only stdout and stderr use credit, and only while a client is attached.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Child;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 
-use crate::child_spawner::{self, ChildSpec, DirectLauncher, Launcher};
+use crate::child_spawner::{DirectLauncher, Launcher};
+use crate::exec_backend::{
+    ExecBackend, ExecInput, ExecRequest, ExitFuture, LocalExecBackend, OutputStream,
+};
 use crate::exec_protocol::{
     ActorIdentity, DetachReason, IncomingMessage, OutgoingMessage, TerminalSize,
 };
 use crate::lifecycle::PidGuard;
 use crate::output_credit::OutputCredit;
 use crate::privilege::{Confinement, SandboxCredentials};
-use crate::pty::OwnedRawFd;
-
-/// Read buffer per chunk of stdout/stderr. Picks 4 KiB to amortize syscall
-/// cost without inflating WS messages — base64 grows by 4/3, so a 4 KiB
-/// read becomes a ~5.5 KiB JSON frame.
-const READ_CHUNK: usize = 4096;
 
 /// Default signal for `exec_cancel { signal: None }`.
 const DEFAULT_KILL_SIGNAL: i32 = libc::SIGTERM;
+
+/// The terminal a tty attach gets when it names no size.
+const DEFAULT_TERMINAL: TerminalSize = TerminalSize { cols: 80, rows: 24 };
 
 /// Scrollback retained per exec so a reattach can replay the recent
 /// output. 64 KiB caps memory per exec while still preserving "the last
@@ -85,51 +84,25 @@ pub struct ExecManager {
 
 struct Inner {
     sessions: Mutex<HashMap<String, SessionHandle>>,
-    creds: Option<SandboxCredentials>,
-    confinement: Confinement,
-    /// Shields exec child PIDs from the PID-1 orphan reaper for the window
-    /// between spawn and this manager's own `Child::wait()`. Exec children
-    /// are direct children of the supervisor, so without this the reaper
-    /// would `waitpid` them first and `run_controller`'s wait would see
-    /// `ECHILD` — losing the exit code. Default (unwired) on hosts without
-    /// a reaper, e.g. the short-lived shell sandbox, where it's a no-op.
-    pid_guard: PidGuard,
-    launcher: Arc<dyn Launcher>,
+    backend: Arc<dyn ExecBackend>,
     finished_exec_retention: Duration,
-}
-
-/// Stdin frame sent from the manager to the writer task. Bytes are written
-/// in send order; `Eof` makes the writer drop the child's stdin (signaling
-/// EOF to the child). Single-channel design avoids a write/EOF race when
-/// both fire in the same poll.
-enum StdinFrame {
-    Bytes(Vec<u8>),
-    Eof,
+    /// Tells an exec apart from a later one that reuses its id after it
+    /// was acknowledged.
+    next_generation: AtomicU64,
 }
 
 struct SessionHandle {
     /// Unbounded so stdin is neither dropped nor able to stall the control
     /// loop: `handle` runs on the WS read loop shared by every exec, policy
-    /// and credential frame, so waiting here for a child that reads stdin
+    /// and credential frame, so waiting here for a command that reads stdin
     /// slowly (or never) would stop all of them. Memory is the cost — stdin
-    /// the child has not read yet waits here.
-    stdin_tx: mpsc::UnboundedSender<StdinFrame>,
-    /// Flip to `true` on first cancel so a second cancel for the same
-    /// exec_id is a no-op. Used in place of the old kill-oneshot
-    /// indirection: cancel now calls `libc::killpg` directly, which
-    /// removes one tokio task scheduling hop from the cancel→reap path
-    /// — that hop was a measurable source of flakiness under runtime
-    /// contention (CI runners pegged, parallel test load).
-    cancelled: Mutex<bool>,
-    /// Set once the child is reaped and its output is drained. Its pid can
-    /// then belong to another process, so a cancel must not signal it.
+    /// the command has not read yet waits in the backend.
+    input: mpsc::UnboundedSender<ExecInput>,
+    /// A second cancel for the same exec is a no-op.
+    cancelled: bool,
+    /// Set once the exec exits. A cancel must not signal past it.
     exited: bool,
-    /// PTY master fd, present only for `tty=true` sessions. The `Arc`
-    /// is the ownership story: as long as the registry holds it, the fd
-    /// is alive. A `resize` clones the Arc out under the lock, so the fd
-    /// can't close mid-ioctl even if the controller removes the entry in
-    /// between. `None` on piped sessions — resize is a no-op there.
-    tty_master_fd: Option<Arc<OwnedRawFd>>,
+    tty: bool,
     /// Channel into the forwarder task. `exec_reattach` sends `SwapDest`
     /// through here to redirect output to a new WS dest.
     fwd_tx: mpsc::UnboundedSender<ForwarderEvent>,
@@ -141,6 +114,7 @@ struct SessionHandle {
     /// by the same `user_id`; `None` is unscoped (legacy / no-actor
     /// attach) and explicitly NOT reattachable.
     owner: Option<ActorIdentity>,
+    generation: u64,
 }
 
 impl ExecManager {
@@ -158,20 +132,27 @@ impl ExecManager {
         pid_guard: PidGuard,
         launcher: Arc<dyn Launcher>,
     ) -> Self {
+        Self::with_backend(Arc::new(LocalExecBackend::new(
+            creds,
+            confinement,
+            pid_guard,
+            launcher,
+        )))
+    }
+
+    pub fn with_backend(backend: Arc<dyn ExecBackend>) -> Self {
         Self {
             inner: std::sync::Arc::new(Inner {
                 sessions: Mutex::new(HashMap::new()),
-                creds,
-                confinement,
-                pid_guard,
-                launcher,
+                backend,
                 finished_exec_retention: FINISHED_EXEC_RETENTION,
+                next_generation: AtomicU64::new(0),
             }),
         }
     }
 
-    /// Route one decoded incoming frame. The manager owns the spawn /
-    /// stdin / kill bookkeeping; all responses go back via `ws_tx`.
+    /// Route one decoded incoming frame. The manager owns the
+    /// stdin / cancel / reattach bookkeeping; all responses go back via `ws_tx`.
     pub async fn handle(&self, msg: IncomingMessage, ws_tx: &mpsc::UnboundedSender<String>) {
         match msg {
             IncomingMessage::ExecAttach {
@@ -187,27 +168,19 @@ impl ExecManager {
                 actor,
                 output_window,
             } => {
-                let output_credit = Arc::new(OutputCredit::new(output_window));
-                if tty {
-                    self.attach_pty(
-                        exec_id,
-                        argv,
-                        env,
-                        cwd,
-                        initial_size,
-                        actor,
-                        output_credit,
-                        ws_tx,
-                    );
-                } else {
-                    self.attach_piped(exec_id, argv, env, cwd, actor, output_credit, ws_tx);
-                }
+                let request = ExecRequest {
+                    argv,
+                    env,
+                    cwd,
+                    tty: tty.then(|| initial_size.unwrap_or(DEFAULT_TERMINAL)),
+                };
+                self.attach(exec_id, request, actor, output_window, ws_tx);
             }
             IncomingMessage::ExecStdin { exec_id, data } => {
                 self.forward_stdin(&exec_id, &data, ws_tx);
             }
             IncomingMessage::ExecStdinEof { exec_id } => {
-                self.signal_stdin_eof(&exec_id);
+                self.send_input(&exec_id, ExecInput::StdinEof);
             }
             IncomingMessage::ExecCancel { exec_id, signal } => {
                 self.cancel(&exec_id, signal.unwrap_or(DEFAULT_KILL_SIGNAL));
@@ -245,15 +218,12 @@ impl ExecManager {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn attach_piped(
+    fn attach(
         &self,
         exec_id: String,
-        argv: Vec<String>,
-        env: HashMap<String, String>,
-        cwd: Option<String>,
+        request: ExecRequest,
         actor: Option<ActorIdentity>,
-        output_credit: Arc<OutputCredit>,
+        output_window: Option<u32>,
         ws_tx: &mpsc::UnboundedSender<String>,
     ) {
         if self.inner.sessions.lock().unwrap().contains_key(&exec_id) {
@@ -266,289 +236,92 @@ impl ExecManager {
             );
             return;
         }
-
-        let spec = ChildSpec {
-            argv,
-            cwd,
-            env,
-            creds: self.inner.creds.clone(),
-            confinement: self.inner.confinement,
-        };
-
-        let mut cmd = child_spawner::build_command(&spec);
-        cmd.stdin(std::process::Stdio::piped());
-        cmd.stdout(std::process::Stdio::piped());
-        cmd.stderr(std::process::Stdio::piped());
-
-        let mut child = match self.inner.launcher.spawn(cmd) {
-            Ok(c) => c,
-            Err(e) => {
-                emit(
-                    ws_tx,
-                    OutgoingMessage::ExecError {
-                        exec_id,
-                        message: format!("spawn failed: {e}"),
-                    },
-                );
+        let tty = request.tty.is_some();
+        let started = match self.inner.backend.start(request) {
+            Ok(started) => started,
+            Err(message) => {
+                emit(ws_tx, OutgoingMessage::ExecError { exec_id, message });
                 return;
             }
         };
-
-        let pid = child.id().unwrap_or(0);
-        // Shield this PID from the reaper for the window between spawn and
-        // `run_controller`'s `child.wait()`. The reaper runs on another
-        // worker, so this task's lack of an await point doesn't fence it —
-        // what makes register-first safe is latency: the child cannot exit
-        // and drive SIGCHLD → reaper wakeup → /proc scan → waitpid in the
-        // handful of instructions between `spawn()` returning and here.
-        // `id()` is `None` only after the child is reaped (impossible this
-        // early), so the guard against 0 is belt-and-braces — it also keeps
-        // a bogus 0 (which release would never clear) out of the set.
-        if pid != 0 {
-            self.inner.pid_guard.protect(pid);
-        }
-        let stdout = child.stdout.take().expect("stdout was piped");
-        let stderr = child.stderr.take().expect("stderr was piped");
-        let stdin = child.stdin.take().expect("stdin was piped");
-
+        let output_credit = Arc::new(OutputCredit::new(output_window));
         let fwd_tx = spawn_forwarder(exec_id.clone(), ws_tx.clone(), output_credit.clone());
-
-        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<StdinFrame>();
-
-        spawn_stdin_writer(stdin, stdin_rx);
-
-        let owner = actor;
-        let handle = SessionHandle {
-            stdin_tx,
-            cancelled: Mutex::new(false),
-            exited: false,
-            tty_master_fd: None,
-            fwd_tx: fwd_tx.clone(),
-            output_credit: output_credit.clone(),
-            pid,
-            owner: owner.clone(),
-        };
+        let generation = self.inner.next_generation.fetch_add(1, Ordering::SeqCst);
         // Register the handle BEFORE announcing the attach so a client that
         // sends stdin / cancel the instant it sees `exec_attached` cannot
         // race the registry insert and have its frame silently no-op.
-        self.inner
-            .sessions
-            .lock()
-            .unwrap()
-            .insert(exec_id.clone(), handle);
-
-        // Emit exec_attached BEFORE spawning pipe readers. On a multi-thread
-        // runtime the forwarder may already be polling on another worker;
-        // the moment a pipe reader exists it can produce Chunk events that
-        // the forwarder races onto ws_tx ahead of this synchronous emit.
-        // Spawning readers strictly after the emit is the simplest
-        // serialisation — there is no Chunk producer in the system until
-        // those tasks are queued, so exec_attached is guaranteed to be the
-        // first frame the client sees.
+        self.inner.sessions.lock().unwrap().insert(
+            exec_id.clone(),
+            SessionHandle {
+                input: started.input,
+                cancelled: false,
+                exited: false,
+                tty,
+                fwd_tx: fwd_tx.clone(),
+                output_credit: output_credit.clone(),
+                pid: started.pid,
+                owner: actor.clone(),
+                generation,
+            },
+        );
+        // Emitted before the output pump starts, so it is the first frame
+        // the client sees.
         emit(
             ws_tx,
             OutgoingMessage::ExecAttached {
                 exec_id: exec_id.clone(),
-                pid,
-                owner,
+                pid: started.pid,
+                owner: actor,
             },
         );
-
-        let stdout_task = spawn_pipe_reader(
-            stdout,
-            Stream::Stdout,
-            fwd_tx.clone(),
-            output_credit.clone(),
-        );
-        let stderr_task = spawn_pipe_reader(stderr, Stream::Stderr, fwd_tx.clone(), output_credit);
-
         let registry = self.inner.clone();
-        tokio::spawn(async move {
-            run_controller(
-                child,
-                exec_id,
-                vec![stdout_task, stderr_task],
-                fwd_tx,
-                registry,
-            )
-            .await;
-        });
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn attach_pty(
-        &self,
-        exec_id: String,
-        argv: Vec<String>,
-        env: HashMap<String, String>,
-        cwd: Option<String>,
-        initial_size: Option<TerminalSize>,
-        actor: Option<ActorIdentity>,
-        output_credit: Arc<OutputCredit>,
-        ws_tx: &mpsc::UnboundedSender<String>,
-    ) {
-        if self.inner.sessions.lock().unwrap().contains_key(&exec_id) {
-            emit(
-                ws_tx,
-                OutgoingMessage::ExecError {
-                    exec_id,
-                    message: "exec_id already in use".into(),
-                },
-            );
-            return;
-        }
-
-        let spec = ChildSpec {
-            argv,
-            cwd,
-            env,
-            creds: self.inner.creds.clone(),
-            confinement: self.inner.confinement,
-        };
-
-        let size = initial_size.map(|s| (s.cols, s.rows)).unwrap_or((80, 24));
-
-        let pty = match child_spawner::spawn_pty_with(&spec, size, &*self.inner.launcher) {
-            Ok(p) => p,
-            Err(e) => {
-                emit(
-                    ws_tx,
-                    OutgoingMessage::ExecError {
-                        exec_id,
-                        message: format!("pty spawn failed: {e}"),
-                    },
-                );
-                return;
-            }
-        };
-
-        let crate::pty::PtyProcess {
-            child,
-            master_fd,
-            reader,
-            writer,
-            pid,
-        } = pty;
-        // Shield the PID from the reaper — see the latency note in
-        // `attach_piped`. The PTY spawn always yields a real pid.
-        self.inner.pid_guard.protect(pid);
-        // Wrap the master fd in an Arc so both the registry and any
-        // in-flight resize call own a share; reader/writer keep their
-        // own dup'd fds and aren't affected by this Arc.
-        let master_fd = Arc::new(master_fd);
-
-        // Single output stream — PTY slave merges stdout+stderr into the
-        // master. The protocol contract reflects this: tty=true never
-        // emits exec_stderr.
-        let fwd_tx = spawn_forwarder(exec_id.clone(), ws_tx.clone(), output_credit.clone());
-
-        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel::<StdinFrame>();
-
-        spawn_stdin_writer(writer, stdin_rx);
-
-        let owner = actor;
-        let handle = SessionHandle {
-            stdin_tx,
-            cancelled: Mutex::new(false),
-            exited: false,
-            tty_master_fd: Some(master_fd),
-            fwd_tx: fwd_tx.clone(),
-            output_credit: output_credit.clone(),
-            pid,
-            owner: owner.clone(),
-        };
-        self.inner
-            .sessions
-            .lock()
-            .unwrap()
-            .insert(exec_id.clone(), handle);
-
-        // Emit exec_attached before spawning the pipe reader. Same
-        // multi-thread frame-ordering reason as in attach_piped.
-        emit(
-            ws_tx,
-            OutgoingMessage::ExecAttached {
-                exec_id: exec_id.clone(),
-                pid,
-                owner,
-            },
-        );
-
-        let output_task = spawn_pipe_reader(reader, Stream::Stdout, fwd_tx.clone(), output_credit);
-
-        let registry = self.inner.clone();
-        tokio::spawn(async move {
-            run_controller(child, exec_id, vec![output_task], fwd_tx, registry).await;
-        });
+        tokio::spawn(run_controller(
+            started.output,
+            started.exit,
+            output_credit,
+            exec_id,
+            generation,
+            fwd_tx,
+            registry,
+        ));
     }
 
     fn resize(&self, exec_id: &str, cols: u16, rows: u16) {
-        let fd = {
-            let sessions = self.inner.sessions.lock().unwrap();
-            sessions.get(exec_id).and_then(|s| s.tty_master_fd.clone())
-        };
-        if let Some(fd) = fd
-            && let Err(e) = crate::pty::resize(fd.raw(), cols, rows)
-        {
-            tracing::debug!(exec_id, ?e, "pty resize failed");
+        let sessions = self.inner.sessions.lock().unwrap();
+        if let Some(session) = sessions.get(exec_id).filter(|s| s.tty) {
+            let _ = session.input.send(ExecInput::Resize { cols, rows });
         }
     }
 
     fn forward_stdin(&self, exec_id: &str, b64_data: &str, ws_tx: &mpsc::UnboundedSender<String>) {
-        let bytes = match B64.decode(b64_data) {
-            Ok(b) => b,
-            Err(e) => {
-                emit(
-                    ws_tx,
-                    OutgoingMessage::ExecError {
-                        exec_id: exec_id.to_string(),
-                        message: format!("invalid base64 on stdin: {e}"),
-                    },
-                );
-                return;
-            }
-        };
-        if let Some(session) = self.inner.sessions.lock().unwrap().get(exec_id) {
-            let _ = session.stdin_tx.send(StdinFrame::Bytes(bytes));
+        match B64.decode(b64_data) {
+            Ok(bytes) => self.send_input(exec_id, ExecInput::Stdin(bytes)),
+            Err(e) => emit(
+                ws_tx,
+                OutgoingMessage::ExecError {
+                    exec_id: exec_id.to_string(),
+                    message: format!("invalid base64 on stdin: {e}"),
+                },
+            ),
         }
     }
 
-    fn signal_stdin_eof(&self, exec_id: &str) {
-        // Queued behind any pending stdin, so the child reads all of it
-        // before EOF.
+    fn send_input(&self, exec_id: &str, input: ExecInput) {
         if let Some(session) = self.inner.sessions.lock().unwrap().get(exec_id) {
-            let _ = session.stdin_tx.send(StdinFrame::Eof);
+            let _ = session.input.send(input);
         }
     }
 
     fn cancel(&self, exec_id: &str, signal: i32) {
-        // Capture the pid and flip the cancelled flag atomically while
-        // holding the sessions lock so two concurrent cancels can't
-        // both reach killpg.
-        let pid = {
-            let sessions = self.inner.sessions.lock().unwrap();
-            let Some(session) = sessions.get(exec_id) else {
-                return;
-            };
-            if session.exited {
-                return;
-            }
-            let mut cancelled = session.cancelled.lock().unwrap();
-            if *cancelled {
-                return;
-            }
-            *cancelled = true;
-            session.pid
+        let mut sessions = self.inner.sessions.lock().unwrap();
+        let Some(session) = sessions.get_mut(exec_id) else {
+            return;
         };
-        // killpg, not kill: every spawned exec is its own process-group
-        // leader (pgid == pid; see child_spawner::build_command and
-        // pty::spawn_pty which both create a new group). Signalling the
-        // group catches descendants like `sleep` under `sh -c "sleep 60"`,
-        // which `kill(pid, ...)` would strand. ESRCH is harmless and
-        // expected (child already gone).
-        if pid > 0 {
-            unsafe { libc::killpg(pid as i32, signal) };
+        if session.exited || session.cancelled {
+            return;
         }
+        session.cancelled = true;
+        let _ = session.input.send(ExecInput::Signal(signal));
     }
 
     /// Tell each client attached to a running exec that the supervisor is
@@ -615,12 +388,7 @@ impl ExecManager {
                     );
                     return;
                 }
-                Some(s) => (
-                    s.fwd_tx.clone(),
-                    s.owner.clone(),
-                    s.pid,
-                    s.tty_master_fd.is_some(),
-                ),
+                Some(s) => (s.fwd_tx.clone(), s.owner.clone(), s.pid, s.tty),
             }
         };
 
@@ -709,20 +477,14 @@ fn check_reattach_owner(
     }
 }
 
-#[derive(Copy, Clone)]
-enum Stream {
-    Stdout,
-    Stderr,
-}
-
 /// Events the forwarder consumes. Three producers:
-/// - pipe readers send `Chunk` for every read.
+/// - the output pump sends `Chunk` for every chunk the backend gives.
 /// - `run_controller` sends `Final` once when the child exits.
 /// - the `exec_reattach` handler sends `SwapDest` to redirect output to
 ///   a new WS client and emit `exec_detached` to the old one.
 enum ForwarderEvent {
     Chunk {
-        stream: Stream,
+        stream: OutputStream,
         bytes: Vec<u8>,
     },
     /// Disconnect the current dest (if any) and attach a new one. The
@@ -775,7 +537,7 @@ enum SwapOutcome {
 /// encoding happens at replay time so memory accounting is straightforward
 /// and we don't pay the 4/3 overhead in steady state.
 struct Scrollback {
-    chunks: std::collections::VecDeque<(Stream, Vec<u8>)>,
+    chunks: std::collections::VecDeque<(OutputStream, Vec<u8>)>,
     bytes: usize,
 }
 
@@ -787,7 +549,7 @@ impl Scrollback {
         }
     }
 
-    fn push(&mut self, stream: Stream, data: &[u8]) {
+    fn push(&mut self, stream: OutputStream, data: &[u8]) {
         self.bytes += data.len();
         self.chunks.push_back((stream, data.to_vec()));
         while self.bytes > SCROLLBACK_CAPACITY_BYTES {
@@ -799,14 +561,14 @@ impl Scrollback {
     }
 }
 
-fn encode_chunk(exec_id: &str, stream: Stream, bytes: &[u8]) -> String {
+fn encode_chunk(exec_id: &str, stream: OutputStream, bytes: &[u8]) -> String {
     let data = B64.encode(bytes);
     let msg = match stream {
-        Stream::Stdout => OutgoingMessage::ExecStdout {
+        OutputStream::Stdout => OutgoingMessage::ExecStdout {
             exec_id: exec_id.to_string(),
             data,
         },
-        Stream::Stderr => OutgoingMessage::ExecStderr {
+        OutputStream::Stderr => OutgoingMessage::ExecStderr {
             exec_id: exec_id.to_string(),
             data,
         },
@@ -952,139 +714,65 @@ async fn closed(dest: &Option<mpsc::UnboundedSender<String>>) {
     }
 }
 
-fn spawn_pipe_reader<R>(
-    mut reader: R,
-    which: Stream,
-    fwd_tx: mpsc::UnboundedSender<ForwarderEvent>,
-    output_credit: Arc<OutputCredit>,
-) -> tokio::task::JoinHandle<()>
-where
-    R: tokio::io::AsyncRead + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        let mut buf = vec![0u8; READ_CHUNK];
-        loop {
-            output_credit.ready().await;
-            match reader.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    output_credit.spend(n);
-                    if fwd_tx
-                        .send(ForwarderEvent::Chunk {
-                            stream: which,
-                            bytes: buf[..n].to_vec(),
-                        })
-                        .is_err()
-                    {
-                        // Forwarder gone (WS closed). Same effect as the
-                        // pre-forwarder code where a failed ws_tx send
-                        // broke the read loop.
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-    })
-}
-
-fn spawn_stdin_writer<W>(mut sink: W, mut stdin_rx: mpsc::UnboundedReceiver<StdinFrame>)
-where
-    W: tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    tokio::spawn(async move {
-        while let Some(frame) = stdin_rx.recv().await {
-            match frame {
-                StdinFrame::Bytes(bytes) => {
-                    if sink.write_all(&bytes).await.is_err() {
-                        return;
-                    }
-                    let _ = sink.flush().await;
-                }
-                StdinFrame::Eof => return,
-            }
-        }
-        // Channel closed without explicit EOF (manager dropped). Falling
-        // through here drops `sink` and the child sees EOF anyway.
-    });
-}
-
 async fn run_controller(
-    mut child: Child,
+    mut output: mpsc::Receiver<(OutputStream, Vec<u8>)>,
+    exit: ExitFuture,
+    output_credit: Arc<OutputCredit>,
     exec_id: String,
-    output_tasks: Vec<tokio::task::JoinHandle<()>>,
+    generation: u64,
     fwd_tx: mpsc::UnboundedSender<ForwarderEvent>,
     registry: std::sync::Arc<Inner>,
 ) {
-    // Captured before `wait()` reaps the child (after which `id()` is
-    // `None`) so we can release the reaper guard once tokio owns the exit.
-    let pid = child.id();
-    let status = child.wait().await;
-    // tokio has now reaped the child, so the reaper can no longer race it;
-    // drop it from the guard set to keep that set bounded across execs.
-    if let Some(pid) = pid {
-        registry.pid_guard.release(pid);
+    // exec_exit is the last frame for the exec_id, and clients trust it as
+    // the stdout/stderr drain marker, so all output goes to the forwarder
+    // before the `Final` that sits behind it in the queue.
+    loop {
+        output_credit.ready().await;
+        let Some((stream, bytes)) = output.recv().await else {
+            break;
+        };
+        output_credit.spend(bytes.len());
+        let _ = fwd_tx.send(ForwarderEvent::Chunk { stream, bytes });
     }
-    let pid = pid.unwrap_or(0);
 
-    // Drain output BEFORE emitting exit — the protocol contract says
-    // exec_exit is the last frame for the exec_id, and clients trust it
-    // as the stdout/stderr drain marker. Awaiting the readers guarantees
-    // their last `Chunk` events have been enqueued on the forwarder, so
-    // the `Final` we send next sits behind them in the queue.
-    for t in output_tasks {
-        let _ = t.await;
-    }
-    // Not before the drain: until the pipes close, descendants in the
-    // process group keep its pgid alive, and a cancel must still reach them.
-    mark_exited(&registry, &exec_id, pid);
-
-    let exit = match status {
-        Ok(st) => OutgoingMessage::ExecExit {
+    let last = match exit.await {
+        Ok(exit) => OutgoingMessage::ExecExit {
             exec_id: exec_id.clone(),
-            code: st.code(),
-            signal: signal_from_status(&st),
+            code: exit.code,
+            signal: exit.signal,
         },
-        Err(e) => OutgoingMessage::ExecError {
+        Err(message) => OutgoingMessage::ExecError {
             exec_id: exec_id.clone(),
-            message: format!("wait failed: {e}"),
+            message,
         },
     };
-    let _ = fwd_tx.send(ForwarderEvent::Final(exit));
+    // A command can close its output and run on, and a cancel must still reach it.
+    mark_exited(&registry, &exec_id, generation);
+    let _ = fwd_tx.send(ForwarderEvent::Final(last));
     // The session handle holds the forwarder's last sender now, so an
     // `exec_ack` that removes it ends the forwarder at once.
     drop(fwd_tx);
 
     tokio::time::sleep(registry.finished_exec_retention).await;
     let mut sessions = registry.sessions.lock().unwrap();
-    if sessions.get(&exec_id).is_some_and(|s| is_exited(s, pid)) {
+    if sessions
+        .get(&exec_id)
+        .is_some_and(|s| is_exited(s, generation))
+    {
         sessions.remove(&exec_id);
     }
 }
 
-fn mark_exited(registry: &Inner, exec_id: &str, pid: u32) {
+fn mark_exited(registry: &Inner, exec_id: &str, generation: u64) {
     if let Some(session) = registry.sessions.lock().unwrap().get_mut(exec_id)
-        && session.pid == pid
+        && session.generation == generation
     {
         session.exited = true;
     }
 }
 
-/// True for the exited session of this exec. The pid tells it apart from
-/// a later exec that reused the id after this one was acknowledged.
-fn is_exited(session: &SessionHandle, pid: u32) -> bool {
-    session.pid == pid && session.exited
-}
-
-#[cfg(unix)]
-fn signal_from_status(st: &std::process::ExitStatus) -> Option<i32> {
-    use std::os::unix::process::ExitStatusExt;
-    st.signal()
-}
-
-#[cfg(not(unix))]
-fn signal_from_status(_: &std::process::ExitStatus) -> Option<i32> {
-    None
+fn is_exited(session: &SessionHandle, generation: u64) -> bool {
+    session.generation == generation && session.exited
 }
 
 fn emit(ws_tx: &mpsc::UnboundedSender<String>, msg: OutgoingMessage) {
@@ -1104,7 +792,9 @@ mod tests {
     // `multi_thread` with 2 workers gives the signal driver its own
     // poll slot. Worker overhead is negligible per-test.
     use super::*;
+    use crate::exec_backend::READ_CHUNK;
     use std::time::Duration;
+    use tokio::process::Child;
     use tokio::sync::mpsc;
     use tokio::time::timeout;
 
@@ -1189,6 +879,105 @@ mod tests {
 
         let exit = frames.last().unwrap();
         assert_eq!(exit["code"], 0);
+    }
+
+    /// A backend with no process: the test plays the command.
+    struct ScriptedBackend {
+        played: Mutex<Option<ScriptedExec>>,
+    }
+
+    struct ScriptedExec {
+        input: mpsc::UnboundedReceiver<ExecInput>,
+        output: mpsc::Sender<(OutputStream, Vec<u8>)>,
+        exit: oneshot::Sender<Result<crate::exec_backend::ExecExit, String>>,
+    }
+
+    impl ExecBackend for ScriptedBackend {
+        fn start(&self, _request: ExecRequest) -> Result<crate::exec_backend::StartedExec, String> {
+            let (input, input_rx) = mpsc::unbounded_channel();
+            let (output_tx, output) = mpsc::channel(1);
+            let (exit_tx, exit_rx) = oneshot::channel();
+            *self.played.lock().unwrap() = Some(ScriptedExec {
+                input: input_rx,
+                output: output_tx,
+                exit: exit_tx,
+            });
+            Ok(crate::exec_backend::StartedExec {
+                pid: 0,
+                input,
+                output,
+                exit: Box::pin(async move { exit_rx.await.map_err(|e| e.to_string())? }),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_exec_on_another_backend_replays_its_output_and_result_on_reattach() {
+        let backend = Arc::new(ScriptedBackend {
+            played: Mutex::new(None),
+        });
+        let mgr = ExecManager::with_backend(backend.clone());
+        let (tx, rx) = channel();
+        attach_sh(&mgr, "vm", "played by the test", &tx).await;
+        let mut exec = backend.played.lock().unwrap().take().expect("started");
+
+        mgr.handle(
+            IncomingMessage::ExecCancel {
+                exec_id: "vm".into(),
+                signal: None,
+            },
+            &tx,
+        )
+        .await;
+        assert!(matches!(
+            exec.input.recv().await,
+            Some(ExecInput::Signal(libc::SIGTERM))
+        ));
+        drop(rx);
+        exec.output
+            .send((OutputStream::Stdout, b"from the guest".to_vec()))
+            .await
+            .unwrap();
+        drop(exec.output);
+        exec.exit
+            .send(Ok(crate::exec_backend::ExecExit {
+                code: None,
+                signal: Some(libc::SIGTERM),
+            }))
+            .unwrap();
+
+        let frames = reattach_frames(&mgr, "vm").await;
+        let types: Vec<_> = frames.iter().map(|f| f["type"].as_str().unwrap()).collect();
+        assert_eq!(types, ["exec_attached", "exec_stdout", "exec_exit"]);
+        assert_eq!(decode_data(&frames[1]), b"from the guest");
+        assert_eq!(frames[2]["signal"], libc::SIGTERM);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_reaches_a_command_that_closed_its_output_and_runs_on() {
+        let backend = Arc::new(ScriptedBackend {
+            played: Mutex::new(None),
+        });
+        let mgr = ExecManager::with_backend(backend.clone());
+        let (tx, _rx) = channel();
+        attach_sh(&mgr, "quiet", "played by the test", &tx).await;
+        let mut exec = backend.played.lock().unwrap().take().expect("started");
+        drop(exec.output);
+        tokio::task::yield_now().await;
+
+        mgr.handle(
+            IncomingMessage::ExecCancel {
+                exec_id: "quiet".into(),
+                signal: None,
+            },
+            &tx,
+        )
+        .await;
+
+        assert!(matches!(
+            exec.input.recv().await,
+            Some(ExecInput::Signal(libc::SIGTERM))
+        ));
     }
 
     struct MarkingLauncher;
@@ -2196,7 +1985,7 @@ mod tests {
         let sessions = mgr.inner.sessions.lock().unwrap();
         let session = sessions.get("done").expect("the exited exec is kept");
         assert!(
-            !*session.cancelled.lock().unwrap(),
+            !session.cancelled,
             "the pid of an exited exec can belong to another process"
         );
     }
@@ -2413,7 +2202,7 @@ mod tests {
         drop(dest1_rx);
 
         fwd.send(ForwarderEvent::Chunk {
-            stream: Stream::Stdout,
+            stream: OutputStream::Stdout,
             bytes: b"out".to_vec(),
         })
         .unwrap();
@@ -2448,7 +2237,7 @@ mod tests {
         let fwd = spawn_forwarder("e1".into(), dest1_tx, Arc::new(OutputCredit::new(None)));
 
         fwd.send(ForwarderEvent::Chunk {
-            stream: Stream::Stdout,
+            stream: OutputStream::Stdout,
             bytes: b"first".to_vec(),
         })
         .unwrap();
@@ -2498,7 +2287,7 @@ mod tests {
 
         // Live chunks after swap route to the new dest.
         fwd.send(ForwarderEvent::Chunk {
-            stream: Stream::Stdout,
+            stream: OutputStream::Stdout,
             bytes: b"second".to_vec(),
         })
         .unwrap();
@@ -2524,7 +2313,7 @@ mod tests {
 
         for i in 0..5 {
             fwd.send(ForwarderEvent::Chunk {
-                stream: Stream::Stdout,
+                stream: OutputStream::Stdout,
                 bytes: format!("chunk-{i}").into_bytes(),
             })
             .unwrap();
@@ -2567,7 +2356,7 @@ mod tests {
         let mut sb = Scrollback::new();
         let chunk = vec![0u8; 1024];
         for _ in 0..100 {
-            sb.push(Stream::Stdout, &chunk);
+            sb.push(OutputStream::Stdout, &chunk);
         }
         assert!(
             sb.bytes <= SCROLLBACK_CAPACITY_BYTES,

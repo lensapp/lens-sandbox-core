@@ -41,6 +41,7 @@ pub mod decision;
 pub mod dns;
 #[cfg(feature = "proxy")]
 pub mod egress;
+pub mod exec_backend;
 pub mod exec_manager;
 pub mod exec_protocol;
 #[cfg(feature = "proxy")]
