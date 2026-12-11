@@ -647,6 +647,24 @@ fn answered_placeholders(
         .collect()
 }
 
+fn answered_access_tokens(
+    cred: &crate::policy_schema::Credential,
+) -> std::collections::BTreeSet<&str> {
+    cred.injections
+        .iter()
+        .filter_map(|injection| match injection {
+            crate::policy_schema::CredentialInjection::OauthTokenAnswer {
+                access_token, ..
+            }
+            | crate::policy_schema::CredentialInjection::OauthRefreshAnswer {
+                access_token, ..
+            } => Some(access_token.as_str()),
+            _ => None,
+        })
+        .filter(|token| !token.is_empty() && Some(*token) != cred.placeholder.as_deref())
+        .collect()
+}
+
 /// Per-credential state that injections mutate. Keeps `apply_injection`
 /// free of the orchestration noise and makes testing individual injection
 /// kinds easier.
@@ -1420,6 +1438,16 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
                     continue;
                 }
                 apply_injection(&cred.id, cred.placeholder.as_deref(), inj, &mut apply);
+                if cred.placeholder.is_some()
+                    && matches!(
+                        inj,
+                        crate::policy_schema::CredentialInjection::Header { .. }
+                    )
+                {
+                    for token in answered_access_tokens(cred) {
+                        apply_injection(&cred.id, Some(token), inj, &mut apply);
+                    }
+                }
             }
 
             if let (Some(env_var), Some(placeholder)) = (&cred.env_var, &cred.placeholder) {
@@ -4920,6 +4948,54 @@ mod tests {
             header_map.is_empty(),
             "uriPlaceholder should not create header injections"
         );
+    }
+
+    #[tokio::test]
+    async fn token_answers_arm_only_their_own_paired_headers() {
+        let state = test_proxy_state();
+        let policy = serde_json::json!({
+            "type": "policy",
+            "credentials": [{
+                "id": "api-client", "placeholder": "parent-marker",
+                "injections": [
+                    {"injectionType": "oauthTokenAnswer", "domain": "login.example.com", "path": "/token", "clientId": "client", "accessToken": "answered-marker", "expiresIn": 3600},
+                    {"injectionType": "oauthRefreshAnswer", "domain": "login.example.com", "path": "/token", "refreshToken": "refresh-marker", "accessToken": "renewed-marker", "expiresIn": 3600},
+                    {"injectionType": "oauthTokenAnswer", "domain": "login.example.com", "path": "/unarmed", "clientId": "client", "accessToken": "", "expiresIn": 3600},
+                    {"injectionType": "header", "domain": "api.example.com", "header": "Authorization", "value": "Bearer real-token"}
+                ]
+            }, {
+                "id": "other-client", "placeholder": "other-marker",
+                "injections": [{"injectionType": "header", "domain": "other.example.com", "header": "Authorization", "value": "Bearer other-secret"}]
+            }]
+        });
+        assert!(matches!(
+            handle_policy(
+                &policy.to_string(),
+                &Some(state.clone()),
+                &PlacedFiles::default()
+            )
+            .await,
+            PolicyResult::Ok(_)
+        ));
+        let map = state.credential_injections.read().unwrap();
+        for marker in ["parent-marker", "answered-marker", "renewed-marker"] {
+            let head = format!("GET / HTTP/1.1\r\nAuthorization: Bearer {marker}");
+            assert!(
+                crate::mitm::inject_headers(&head, &map["api.example.com"])
+                    .contains("Authorization: Bearer real-token"),
+                "{marker}"
+            );
+            assert!(
+                crate::mitm::inject_headers(&head, &map["other.example.com"])
+                    .contains(&format!("Authorization: Bearer {marker}"))
+            );
+        }
+        for token in ["refresh-marker", "caller-owned", ""] {
+            let head = format!("GET / HTTP/1.1\r\nAuthorization: Bearer {token}");
+            assert!(
+                !crate::mitm::inject_headers(&head, &map["api.example.com"]).contains("real-token")
+            );
+        }
     }
 
     #[tokio::test]
