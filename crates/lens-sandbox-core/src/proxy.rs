@@ -1562,7 +1562,7 @@ async fn handle_http_forward(
     if let Err(detail) = crate::body_field::inject_body_fields(
         &mut client,
         &modified,
-        &crate::mitm::matching_injections(&header_str, &injections),
+        &crate::mitm::matching_injections(&relative_request, &injections),
         crate::http_body::determine_body_framing(&header_str),
         &mut buffered_body,
     )
