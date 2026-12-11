@@ -697,9 +697,7 @@ fn apply_injection(
                 .entry(domain.to_lowercase())
                 .or_default()
                 .push(crate::proxy::CredentialInjection {
-                    placeholder: cred_placeholder
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string),
+                    placeholder: cred_placeholder.map(str::to_string),
                     header: header.clone(),
                     value: value.clone(),
                     body,
@@ -1720,6 +1718,22 @@ mod tests {
             let sent = crate::mitm::inject_headers(&head, &injections);
             assert!(sent.contains(&format!("x-api-key: {expected}")), "{sent}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_empty_placeholder_never_turns_into_unconditional_injection() {
+        let state = test_host_state();
+        let frame = hub_fill_frame(Some(""), "Bearer connected-secret");
+        apply_policy_frame(&frame.to_string(), &state)
+            .await
+            .unwrap();
+        let injections = crate::proxy::collect_header_injections(&state, "hub.some-hub.example");
+        let sent = crate::mitm::inject_headers(
+            "GET / HTTP/1.1\r\nAuthorization: Bearer own-secret",
+            &injections,
+        );
+        assert!(sent.contains("Bearer own-secret"), "{sent}");
+        assert!(!sent.contains("connected-secret"));
     }
 
     fn hub_fill_frame(placeholder: Option<&str>, value: &str) -> serde_json::Value {
