@@ -125,12 +125,11 @@ impl Resend {
         let sent = matching_injections(&self.head, &self.sent);
         let now = matching_injections(&self.head, &current);
         let renewed = sent.iter().any(|old| {
-            (old.fills.is_none() || carries_the_fill(&self.head, old))
-                && now.iter().any(|new| {
-                    new.header.eq_ignore_ascii_case(&old.header)
-                        && new.fills == old.fills
-                        && new.value != old.value
-                })
+            now.iter().any(|new| {
+                new.header.eq_ignore_ascii_case(&old.header)
+                    && new.placeholder == old.placeholder
+                    && new.value != old.value
+            })
         });
         // A credential that travels in the body went into the body read the
         // first time, so the body would still carry the old value.
@@ -2004,7 +2003,7 @@ where
     if let Err(reason) = crate::body_field::inject_body_fields(
         &mut tls_client,
         &modified,
-        &matching_injections(&header_injected, effective_injections),
+        &matching_injections(&head, effective_injections),
         body_mode,
         &mut buffered_body,
     )
@@ -2022,7 +2021,7 @@ where
         && !signed
         && destination.is_none()
         && (buffered_body.is_some() || body_mode == BodyFraming::None)
-        && matching_injections(&header_injected, effective_injections)
+        && matching_injections(&head, effective_injections)
             .iter()
             .all(|injection| injection.body.is_none()))
     .then(|| Resend {
@@ -2325,6 +2324,7 @@ pub(crate) fn matching_injections<'a>(
         .iter()
         .filter(|inj| {
             crate::routing::injection_covers_request(&inj.rules, method, &normalized_path)
+                && (inj.placeholder.is_none() || carries_the_fill(header_block, inj))
         })
         .collect()
 }
@@ -2336,7 +2336,7 @@ pub(crate) fn inject_headers(header_block: &str, injections: &[CredentialInjecti
 
     let (fills, sets): (Vec<&CredentialInjection>, Vec<&CredentialInjection>) = matching_injections
         .into_iter()
-        .partition(|inj| inj.fills.is_some());
+        .partition(|inj| inj.placeholder.is_some());
 
     // Build a set of header names we're injecting (lowercased)
     let inject_names: HashSet<String> = sets.iter().map(|inj| inj.header.to_lowercase()).collect();
@@ -2366,9 +2366,7 @@ pub(crate) fn inject_headers(header_block: &str, injections: &[CredentialInjecti
         if name == "connection" && !is_upgrade {
             continue;
         }
-        let filled = (name == "authorization")
-            .then(|| fills.iter().find_map(|inj| filled_authorization(line, inj)))
-            .flatten();
+        let filled = fills.iter().find_map(|inj| filled_header(line, inj));
         result.push(filled.unwrap_or_else(|| line.to_string()));
     }
 
@@ -2384,38 +2382,31 @@ pub(crate) fn inject_headers(header_block: &str, injections: &[CredentialInjecti
     result.join("\r\n")
 }
 
-/// The `Authorization` line with `inj`'s placeholder filled, or `None` when
-/// the line does not carry the placeholder as its whole Bearer token or Basic
-/// password.
-fn filled_authorization(line: &str, inj: &CredentialInjection) -> Option<String> {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD as BASE64;
-
-    let fill = inj.fills.as_ref()?;
+fn filled_header(line: &str, inj: &CredentialInjection) -> Option<String> {
+    let placeholder = inj
+        .placeholder
+        .as_deref()
+        .filter(|value| !value.is_empty())?;
     let (name, value) = line.split_once(':')?;
-    if !name.trim().eq_ignore_ascii_case("authorization") {
+    if !name.trim().eq_ignore_ascii_case(&inj.header) {
         return None;
     }
-    let (scheme, token) = value.trim().split_once(' ')?;
-    let token = token.trim();
-    let secret = inj.value.replace(['\r', '\n'], "");
-    let filled = if scheme.eq_ignore_ascii_case("bearer") && token == fill.placeholder {
-        format!("Bearer {secret}")
-    } else if scheme.eq_ignore_ascii_case("basic") {
-        let (user, password) = basic_credentials(token)?;
-        if password != fill.placeholder {
+    let value = value.trim();
+    let matches = if name.trim().eq_ignore_ascii_case("authorization") {
+        let (scheme, token) = value.split_once(' ')?;
+        let (rendered_scheme, _) = inj.value.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case(rendered_scheme) {
             return None;
         }
-        let username = if fill.username.is_empty() {
-            user
+        if scheme.eq_ignore_ascii_case("basic") {
+            basic_credentials(token).is_some_and(|(_, password)| password == placeholder)
         } else {
-            fill.username.replace(['\r', '\n'], "")
-        };
-        format!("Basic {}", BASE64.encode(format!("{username}:{secret}")))
+            token.trim() == placeholder
+        }
     } else {
-        return None;
+        value.contains(placeholder)
     };
-    Some(format!("{name}: {filled}"))
+    matches.then(|| format!("{name}: {}", inj.value.replace(['\r', '\n'], "")))
 }
 
 /// The user and the password of a `Basic` token, or `None` when it is not base64 of `user:password`.
@@ -2442,12 +2433,12 @@ fn basic_passwords(header_block: &str) -> Vec<String> {
         .collect()
 }
 
-/// Whether some `Authorization` header of `header_block` carries `inj`'s placeholder.
+/// Whether the declared header carries this injection’s placeholder.
 fn carries_the_fill(header_block: &str, inj: &CredentialInjection) -> bool {
     header_block
         .split("\r\n")
         .skip(1)
-        .any(|line| filled_authorization(line, inj).is_some())
+        .any(|line| filled_header(line, inj).is_some())
 }
 
 /// Rewrite `__lens_cred:<name>__` placeholders in the request line only.
@@ -2712,7 +2703,7 @@ mod tests {
         let headers =
             "GET /api HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: old\r\nAccept: */*";
         let injections = vec![CredentialInjection {
-            fills: None,
+            placeholder: None,
             header: "Authorization".to_string(),
             value: "token ghp_new".to_string(),
             body: None,
@@ -2729,7 +2720,7 @@ mod tests {
     fn inject_headers_adds_new() {
         let headers = "GET /api HTTP/1.1\r\nHost: api.github.com";
         let injections = vec![CredentialInjection {
-            fills: None,
+            placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer sk-xxx".to_string(),
             body: None,
@@ -2744,7 +2735,7 @@ mod tests {
     fn inject_headers_sanitizes_crlf() {
         let headers = "GET / HTTP/1.1\r\nHost: evil.com";
         let injections = vec![CredentialInjection {
-            fills: None,
+            placeholder: None,
             header: "Authorization".to_string(),
             value: "token abc\r\nEvil: injected".to_string(),
             body: None,
@@ -2769,14 +2760,14 @@ mod tests {
         let headers = "POST /v1/chat HTTP/1.1\r\nHost: api.openai.com";
         let injections = vec![
             CredentialInjection {
-                fills: None,
+                placeholder: None,
                 header: "Authorization".to_string(),
                 value: "Bearer sk-test".to_string(),
                 body: None,
                 rules: vec![],
             },
             CredentialInjection {
-                fills: None,
+                placeholder: None,
                 header: "X-Custom".to_string(),
                 value: "custom-value".to_string(),
                 body: None,
@@ -2796,7 +2787,7 @@ mod tests {
         let headers = "GET /v1/clusters/abc/proxy/api HTTP/1.1\r\nHost: lens.example.com\r\nAuthorization: Bearer lnsc_token";
         // This injection only applies to /v1/projects/*/llm/** paths
         let injections = vec![CredentialInjection {
-            fills: None,
+            placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer sandbox_token".to_string(),
             body: None,
@@ -2819,7 +2810,7 @@ mod tests {
             "POST /v1/projects/123/llm/bedrock/us-east-1/invoke HTTP/1.1\r\nHost: lens.example.com";
         // This injection only applies to /v1/projects/*/llm/* paths
         let injections = vec![CredentialInjection {
-            fills: None,
+            placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer sandbox_token".to_string(),
             body: None,
@@ -2840,7 +2831,7 @@ mod tests {
         // Global LLM endpoint (auto-resolve project)
         let headers = "POST /v1/llm/bedrock/us-east-1/invoke HTTP/1.1\r\nHost: lens.example.com";
         let injections = vec![CredentialInjection {
-            fills: None,
+            placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer sandbox_token".to_string(),
             body: None,
@@ -2867,7 +2858,7 @@ mod tests {
         // Kubernetes proxy endpoint - should NOT get sandbox token
         let headers = "GET /v1/clusters/abc/proxy/api/v1/nodes HTTP/1.1\r\nHost: lens.example.com\r\nAuthorization: Bearer lnsc_cluster_token";
         let injections = vec![CredentialInjection {
-            fills: None,
+            placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer sandbox_token".to_string(),
             body: None,
@@ -2895,7 +2886,7 @@ mod tests {
         // Exact-path rule must still match when the request carries a query string.
         let headers = "GET /repos/foo?admin=true HTTP/1.1\r\nHost: api.github.com";
         let injections = vec![CredentialInjection {
-            fills: None,
+            placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer ghp_token".to_string(),
             body: None,
@@ -2919,7 +2910,7 @@ mod tests {
         // credentials on `/admin/secret`. Normalization resolves `..` first.
         let headers = "GET /repos/foo/../../admin/secret HTTP/1.1\r\nHost: api.github.com";
         let injections = vec![CredentialInjection {
-            fills: None,
+            placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer ghp_token".to_string(),
             body: None,
@@ -2939,7 +2930,7 @@ mod tests {
     fn inject_headers_case_insensitive_replace() {
         let headers = "GET / HTTP/1.1\r\nauthorization: old-value";
         let injections = vec![CredentialInjection {
-            fills: None,
+            placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer new-value".to_string(),
             body: None,
@@ -3326,7 +3317,7 @@ mod tests {
     async fn mitm_tunnel_injects_and_replaces_header() {
         let (headers, response, audits) = run_mitm_harness(
             vec![CredentialInjection {
-                fills: None,
+                placeholder: None,
                 header: "x-api-key".to_string(),
                 value: "secret-injected-key".to_string(),
                 body: None,
@@ -3352,7 +3343,7 @@ mod tests {
     async fn mitm_direct_sets_tunnel_false_in_audit() {
         let (_headers, _response, audits) = run_mitm_harness(
             vec![CredentialInjection {
-                fills: None,
+                placeholder: None,
                 header: "Authorization".to_string(),
                 value: "Bearer sk-test".to_string(),
                 body: None,
@@ -3372,14 +3363,14 @@ mod tests {
         let (headers, _response, _audits) = run_mitm_harness(
             vec![
                 CredentialInjection {
-                    fills: None,
+                    placeholder: None,
                     header: "x-api-key".to_string(),
                     value: "key-123".to_string(),
                     body: None,
                     rules: vec![],
                 },
                 CredentialInjection {
-                    fills: None,
+                    placeholder: None,
                     header: "Authorization".to_string(),
                     value: "Bearer token-456".to_string(),
                     body: None,
@@ -3405,7 +3396,7 @@ mod tests {
 
     fn slack_injection(rules: Vec<crate::policy_schema::HttpRequestMatch>) -> CredentialInjection {
         CredentialInjection {
-            fills: None,
+            placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer xoxb-real".to_string(),
             body: Some(crate::body_field::BodyField {
@@ -4254,7 +4245,7 @@ mod tests {
         }];
         let (headers, response, _audits) = run_mitm_harness_with_rules(
             vec![CredentialInjection {
-                fills: None,
+                placeholder: None,
                 header: "Authorization".to_string(),
                 value: "Bearer my-token".to_string(),
                 body: None,
@@ -6188,7 +6179,7 @@ mod tests {
     fn inject_headers_still_injects_credentials_for_upgrade_request() {
         let headers = "GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
         let injections = vec![CredentialInjection {
-            fills: None,
+            placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer token-xyz".to_string(),
             body: None,
@@ -6642,7 +6633,7 @@ mod tests {
             HostResponse::ArmAndAllow {
                 domain: "test.example.com".to_string(),
                 injection: CredentialInjection {
-                    fills: None,
+                    placeholder: None,
                     header: "Authorization".to_string(),
                     value: "Bearer real-secret".to_string(),
                     body: None,
@@ -6698,7 +6689,7 @@ mod tests {
             HostResponse::ArmAndAllow {
                 domain: "*.example.com".to_string(),
                 injection: CredentialInjection {
-                    fills: None,
+                    placeholder: None,
                     header: "Authorization".to_string(),
                     value: "Bearer real-secret".to_string(),
                     body: None,
@@ -6742,7 +6733,7 @@ mod tests {
             HostResponse::ArmAndAllow {
                 domain: "test.example.com:8443".to_string(),
                 injection: CredentialInjection {
-                    fills: None,
+                    placeholder: None,
                     header: "Authorization".to_string(),
                     value: "Bearer real-secret".to_string(),
                     body: None,
@@ -7037,7 +7028,7 @@ mod tests {
                     let cred = v["credentialId"].as_str().unwrap().to_string();
                     let injection = if cred == "github" {
                         CredentialInjection {
-                            fills: None,
+                            placeholder: None,
                             header: "Authorization".into(),
                             value: "Bearer real-github".into(),
                             body: None,
@@ -7045,7 +7036,7 @@ mod tests {
                         }
                     } else {
                         CredentialInjection {
-                            fills: None,
+                            placeholder: None,
                             header: "X-OpenAI-Key".into(),
                             value: "real-openai".into(),
                             body: None,
