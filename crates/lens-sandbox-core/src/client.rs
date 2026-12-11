@@ -616,7 +616,6 @@ fn injection_domain(inj: &crate::policy_schema::CredentialInjection) -> &str {
     match inj {
         CredentialInjection::Header { domain, .. }
         | CredentialInjection::UriPlaceholder { domain, .. }
-        | CredentialInjection::AuthorizationPlaceholder { domain, .. }
         | CredentialInjection::AwsSigv4 { domain, .. }
         | CredentialInjection::OauthTokenAnswer { domain, .. }
         | CredentialInjection::OauthRefreshAnswer { domain, .. } => domain,
@@ -637,7 +636,6 @@ fn answered_placeholders(
         } => vec![access_token.as_str(), refresh_token.as_str()],
         crate::policy_schema::CredentialInjection::Header { .. }
         | crate::policy_schema::CredentialInjection::UriPlaceholder { .. }
-        | crate::policy_schema::CredentialInjection::AuthorizationPlaceholder { .. }
         | crate::policy_schema::CredentialInjection::AwsSigv4 { .. } => vec![],
     });
     // An unarmed answer has no access token yet, and an empty string is no
@@ -699,7 +697,9 @@ fn apply_injection(
                 .entry(domain.to_lowercase())
                 .or_default()
                 .push(crate::proxy::CredentialInjection {
-                    fills: None,
+                    placeholder: cred_placeholder
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string),
                     header: header.clone(),
                     value: value.clone(),
                     body,
@@ -730,35 +730,6 @@ fn apply_injection(
                 .entry(domain)
                 .or_default()
                 .push((placeholder.to_string(), value.clone()));
-        }
-        crate::policy_schema::CredentialInjection::AuthorizationPlaceholder {
-            domain,
-            username,
-            value,
-        } => {
-            let Some(placeholder) = cred_placeholder.filter(|p| !p.is_empty()) else {
-                tracing::error!(
-                    cred_id,
-                    domain = %domain,
-                    "dropping authorizationPlaceholder injection: parent credential has no placeholder"
-                );
-                return;
-            };
-            state
-                .injection_map
-                .entry(domain.to_lowercase())
-                .or_default()
-                .push(crate::proxy::CredentialInjection {
-                    header: "Authorization".to_string(),
-                    value: value.clone(),
-                    body: None,
-                    rules: Vec::new(),
-                    fills: Some(crate::proxy::AuthorizationFill {
-                        placeholder: placeholder.to_string(),
-                        username: username.clone(),
-                    }),
-                });
-            *state.header_count += 1;
         }
         crate::policy_schema::CredentialInjection::OauthTokenAnswer {
             domain,
@@ -1688,6 +1659,69 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn header_injections_preserve_own_credentials_and_anonymous_requests() {
+        let state = test_host_state();
+        let frame = serde_json::json!({
+            "type": "policy", "credentials": [{
+                "id": "provider", "placeholder": "provider_PLACEHOLDER",
+                "injections": [{"injectionType": "header", "domain": "api.example.com",
+                    "header": "Authorization", "value": "Bearer connected-secret"}]
+            }]
+        });
+        apply_policy_frame(&frame.to_string(), &state)
+            .await
+            .unwrap();
+        let injections = crate::proxy::collect_header_injections(&state, "api.example.com");
+        for (carried, expected) in [
+            (
+                "Authorization: Bearer own-secret\r\n",
+                Some("Bearer own-secret"),
+            ),
+            ("", None),
+            (
+                "Authorization: Bearer provider_PLACEHOLDER\r\n",
+                Some("Bearer connected-secret"),
+            ),
+            (
+                "Authorization: Bearer provider_PLACEHOLDERextra\r\n",
+                Some("Bearer provider_PLACEHOLDERextra"),
+            ),
+        ] {
+            let head = format!("GET / HTTP/1.1\r\nHost: api.example.com\r\n{carried}\r\n");
+            let sent = crate::mitm::inject_headers(&head, &injections);
+            let authorization = sent
+                .split("\r\n")
+                .find_map(|line| line.strip_prefix("Authorization: "));
+            assert_eq!(authorization, expected, "{head}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_custom_header_injection_only_replaces_its_own_placeholder() {
+        let state = test_host_state();
+        let frame = serde_json::json!({
+            "type": "policy", "credentials": [{
+                "id": "provider", "placeholder": "provider_PLACEHOLDER",
+                "injections": [{"injectionType": "header", "domain": "api.example.com",
+                    "header": "X-Api-Key", "value": "connected-secret"}]
+            }]
+        });
+        apply_policy_frame(&frame.to_string(), &state)
+            .await
+            .unwrap();
+        let injections = crate::proxy::collect_header_injections(&state, "api.example.com");
+        for (carried, expected) in [
+            ("own-secret", "own-secret"),
+            ("provider_PLACEHOLDER", "connected-secret"),
+        ] {
+            let head =
+                format!("GET / HTTP/1.1\r\nHost: api.example.com\r\nx-api-key: {carried}\r\n");
+            let sent = crate::mitm::inject_headers(&head, &injections);
+            assert!(sent.contains(&format!("x-api-key: {expected}")), "{sent}");
+        }
+    }
+
     fn hub_fill_frame(placeholder: Option<&str>, value: &str) -> serde_json::Value {
         serde_json::json!({
             "type": "policy",
@@ -1696,9 +1730,9 @@ mod tests {
                 "envVar": "SOME_HUB_TOKEN",
                 "placeholder": placeholder,
                 "injections": [{
-                    "injectionType": "authorizationPlaceholder",
+                    "injectionType": "header",
                     "domain": "Hub.Some-Hub.example",
-                    "username": "some-fleet/some-sub",
+                    "header": "Authorization",
                     "value": value
                 }]
             }]
@@ -1719,17 +1753,13 @@ mod tests {
         assert_eq!(injections.len(), 1);
         assert_eq!(injections[0].value, "some-login");
         assert_eq!(
-            injections[0].fills,
-            Some(crate::proxy::AuthorizationFill {
-                placeholder: "some_PLACEHOLDER".to_string(),
-                username: "some-fleet/some-sub".to_string(),
-            })
+            injections[0].placeholder,
+            Some("some_PLACEHOLDER".to_string())
         );
     }
 
     #[tokio::test]
-    async fn given_an_authorization_placeholder_whose_credential_has_no_placeholder_when_the_policy_applies_then_nothing_is_filled()
-     {
+    async fn a_core_header_without_a_placeholder_keeps_explicit_unconditional_injection() {
         let state = test_host_state();
         let frame = hub_fill_frame(None, "some-login");
 
@@ -1737,7 +1767,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(crate::proxy::collect_header_injections(&state, "hub.some-hub.example").is_empty());
+        assert_eq!(
+            crate::proxy::collect_header_injections(&state, "hub.some-hub.example")[0].placeholder,
+            None
+        );
     }
 
     #[tokio::test]

@@ -1,5 +1,4 @@
-//! An `authorizationPlaceholder` injection fills its placeholder where the
-//! request's `Authorization` header carries it, and changes no other request.
+//! Ordinary header injections select only the matching placeholder and scheme.
 
 use super::*;
 use base64::Engine as _;
@@ -9,16 +8,16 @@ const PLACEHOLDER: &str = "lnshub_LNSPLACEHOLDER0000000000";
 const LOGIN: &str = "lnshub_pat_some-login";
 
 fn fill(username: &str) -> Vec<CredentialInjection> {
-    vec![CredentialInjection {
-        header: "Authorization".to_string(),
-        value: LOGIN.to_string(),
-        body: None,
-        rules: vec![],
-        fills: Some(crate::proxy::AuthorizationFill {
-            placeholder: PLACEHOLDER.to_string(),
-            username: username.to_string(),
-        }),
-    }]
+    [format!("Bearer {LOGIN}"), basic(username, LOGIN)]
+        .into_iter()
+        .map(|value| CredentialInjection {
+            header: "Authorization".to_string(),
+            value,
+            body: None,
+            rules: vec![],
+            placeholder: Some(PLACEHOLDER.to_string()),
+        })
+        .collect()
 }
 
 fn basic(user: &str, password: &str) -> String {
@@ -198,7 +197,8 @@ fn given_an_unarmed_placeholder_as_a_basic_password_when_the_request_is_scanned_
 fn with_the_fill(login: &str) -> std::sync::Arc<crate::proxy::ProxyState> {
     let (state, _rx) = crate::proxy::tests::test_state();
     let mut fills = fill("some-user");
-    fills[0].value = login.to_string();
+    fills[0].value = format!("Bearer {login}");
+    fills[1].value = basic("some-user", login);
     state
         .credential_injections
         .write()
@@ -244,13 +244,12 @@ fn given_a_renewed_login_when_a_request_carried_the_registry_jwt_then_it_is_not_
 }
 
 #[test]
-fn given_a_basic_placeholder_and_no_stored_user_when_the_request_passes_then_it_keeps_the_users_own_name()
- {
+fn a_basic_header_template_can_render_an_empty_username() {
     let head = request("/token", Some(&basic("alice", PLACEHOLDER)));
 
     let sent = inject_headers(&head, &fill(""));
 
-    assert_eq!(authorizations(&sent), [basic("alice", LOGIN)]);
+    assert_eq!(authorizations(&sent), [basic("", LOGIN)]);
 }
 
 #[test]
@@ -271,11 +270,10 @@ fn given_another_credentials_fill_was_renewed_when_a_request_carried_this_placeh
  {
     let (state, _rx) = crate::proxy::tests::test_state();
     let mut other = fill("some-user");
-    other[0].value = "some-other-login".to_string();
-    other[0].fills = Some(crate::proxy::AuthorizationFill {
-        placeholder: "other_PLACEHOLDER".to_string(),
-        username: "some-user".to_string(),
-    });
+    for injection in &mut other {
+        injection.value = injection.value.replace(LOGIN, "some-other-login");
+        injection.placeholder = Some("other_PLACEHOLDER".to_string());
+    }
     let mut both = fill("some-user");
     both.extend(other);
     state
@@ -286,4 +284,67 @@ fn given_another_credentials_fill_was_renewed_when_a_request_carried_this_placeh
     let carried = resend(request("/token", Some(&basic("x", PLACEHOLDER))));
 
     assert!(carried.renewed_head(&state).is_none());
+}
+
+#[test]
+fn a_skipped_header_cannot_supply_a_body_field() {
+    let mut injections = fill("some-user");
+    injections[0].body = Some(crate::body_field::BodyField {
+        field: "access_token".into(),
+        value: LOGIN.into(),
+    });
+    for head in [request("/", None), request("/", Some("Bearer own-token"))] {
+        assert!(matching_injections(&head, &injections).is_empty());
+    }
+    let head = request("/", Some(&format!("Bearer {PLACEHOLDER}")));
+    let matched = matching_injections(&head, &injections);
+    assert_eq!(matched.len(), 1);
+    assert!(matched[0].body.is_some());
+}
+
+#[test]
+fn a_header_placeholder_selects_one_of_two_connections() {
+    let mut injections = fill("some-user");
+    let mut other = injections[0].clone();
+    other.placeholder = Some("second_PLACEHOLDER".into());
+    other.value = "Bearer second-secret".into();
+    injections.push(other);
+    let sent = inject_headers(
+        &request("/", Some("Bearer second_PLACEHOLDER")),
+        &injections,
+    );
+    assert_eq!(authorizations(&sent), ["Bearer second-secret"]);
+}
+
+#[test]
+fn custom_header_matching_does_not_decode_base64() {
+    let injection = CredentialInjection {
+        header: "X-Api-Key".into(),
+        value: LOGIN.into(),
+        body: None,
+        rules: vec![],
+        placeholder: Some(PLACEHOLDER.into()),
+    };
+    for value in [basic("user", PLACEHOLDER), "own-key".into()] {
+        let line = format!("X-Api-Key: {value}");
+        assert!(filled_header(&line, &injection).is_none());
+    }
+    assert_eq!(
+        filled_header(&format!("x-api-key: Key {PLACEHOLDER}"), &injection),
+        Some(format!("x-api-key: {LOGIN}"))
+    );
+}
+
+#[test]
+fn placeholder_matching_preserves_the_path_restriction() {
+    let mut injections = fill("some-user");
+    injections[0].rules = vec![crate::policy_schema::HttpRequestMatch {
+        path: Some("/allowed".into()),
+        method: None,
+    }];
+    let head = request("/elsewhere", Some(&format!("Bearer {PLACEHOLDER}")));
+    assert_eq!(
+        authorizations(&inject_headers(&head, &injections)),
+        [format!("Bearer {PLACEHOLDER}")]
+    );
 }

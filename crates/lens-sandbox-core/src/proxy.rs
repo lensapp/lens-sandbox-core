@@ -201,17 +201,8 @@ pub struct CredentialInjection {
     /// Optional path rules. When present, only inject for matching requests.
     /// When empty, inject for all requests to the domain.
     pub rules: Vec<crate::policy_schema::HttpRequestMatch>,
-    /// When set, `value` is the bare secret, and only an `Authorization`
-    /// header that carries this placeholder changes.
-    pub fills: Option<AuthorizationFill>,
-}
-
-/// The placeholder an `authorizationPlaceholder` injection fills, and the
-/// user name a filled `Basic` header carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuthorizationFill {
-    pub placeholder: String,
-    pub username: String,
+    /// Only a header carrying this placeholder changes; none explicitly sets it unconditionally.
+    pub placeholder: Option<String>,
 }
 
 /// Shared state for the proxy — upstream + routes can be updated at runtime.
@@ -1571,7 +1562,7 @@ async fn handle_http_forward(
     if let Err(detail) = crate::body_field::inject_body_fields(
         &mut client,
         &modified,
-        &crate::mitm::matching_injections(&header_injected, &injections),
+        &crate::mitm::matching_injections(&header_str, &injections),
         crate::http_body::determine_body_framing(&header_str),
         &mut buffered_body,
     )
@@ -7754,7 +7745,7 @@ pub(crate) mod tests {
         state.credential_injections.write().unwrap().insert(
             "10.0.0.5".to_string(),
             vec![CredentialInjection {
-                fills: None,
+                placeholder: None,
                 header: "X-Api-Key".to_string(),
                 value: "some-key".to_string(),
                 body: None,
@@ -10718,7 +10709,7 @@ pub(crate) mod tests {
         state.credential_injections.write().unwrap().insert(
             "api.some-provider.example".to_string(),
             vec![CredentialInjection {
-                fills: None,
+                placeholder: None,
                 header: "Authorization".to_string(),
                 value: "Bearer some-token".to_string(),
                 body: None,
@@ -10771,7 +10762,7 @@ pub(crate) mod tests {
         state.credential_injections.write().unwrap().insert(
             "api.example.com".to_string(),
             vec![CredentialInjection {
-                fills: None,
+                placeholder: None,
                 header: "Authorization".to_string(),
                 value: "Bearer xoxb-real".to_string(),
                 body: Some(crate::body_field::BodyField {
