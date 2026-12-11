@@ -2320,11 +2320,22 @@ pub(crate) fn matching_injections<'a>(
     let raw_path = parts.get(1).unwrap_or(&"/");
     let raw_no_query = raw_path.split('?').next().unwrap_or(raw_path);
     let normalized_path = crate::routing::normalize_path(raw_no_query);
-    injections
+    let eligible: Vec<_> = injections
         .iter()
         .filter(|inj| {
             crate::routing::injection_covers_request(&inj.rules, method, &normalized_path)
                 && (inj.placeholder.is_none() || carries_the_fill(header_block, inj))
+        })
+        .collect();
+    eligible
+        .iter()
+        .copied()
+        .filter(|inj| {
+            inj.placeholder.is_none()
+                || header_block.split("\r\n").skip(1).any(|line| {
+                    selected_fill(line, &eligible)
+                        .is_some_and(|selected| std::ptr::eq(selected, *inj))
+                })
         })
         .collect()
 }
@@ -2366,7 +2377,7 @@ pub(crate) fn inject_headers(header_block: &str, injections: &[CredentialInjecti
         if name == "connection" && !is_upgrade {
             continue;
         }
-        let filled = fills.iter().find_map(|inj| filled_header(line, inj));
+        let filled = selected_fill(line, &fills).and_then(|inj| filled_header(line, inj));
         result.push(filled.unwrap_or_else(|| line.to_string()));
     }
 
@@ -2380,6 +2391,28 @@ pub(crate) fn inject_headers(header_block: &str, injections: &[CredentialInjecti
     }
 
     result.join("\r\n")
+}
+
+fn selected_fill<'a>(
+    line: &str,
+    injections: &[&'a CredentialInjection],
+) -> Option<&'a CredentialInjection> {
+    injections
+        .iter()
+        .copied()
+        .filter(|inj| filled_header(line, inj).is_some())
+        .min_by_key(|inj| {
+            let same_scheme = line.split_once(':').is_some_and(|(_, value)| {
+                match (value.trim().split_once(' '), inj.value.split_once(' ')) {
+                    (Some((request, _)), Some((rendered, _))) => {
+                        request.eq_ignore_ascii_case(rendered)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                }
+            });
+            u8::from(inj.header.eq_ignore_ascii_case("authorization") && !same_scheme)
+        })
 }
 
 fn filled_header(line: &str, inj: &CredentialInjection) -> Option<String> {
@@ -2396,10 +2429,6 @@ fn filled_header(line: &str, inj: &CredentialInjection) -> Option<String> {
         true
     } else if name.trim().eq_ignore_ascii_case("authorization") {
         let (scheme, token) = value.split_once(' ')?;
-        let (rendered_scheme, _) = inj.value.split_once(' ')?;
-        if !scheme.eq_ignore_ascii_case(rendered_scheme) {
-            return None;
-        }
         if scheme.eq_ignore_ascii_case("basic") {
             basic_credentials(token).is_some_and(|(_, password)| password == placeholder)
         } else {

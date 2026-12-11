@@ -338,10 +338,12 @@ fn custom_header_matching_does_not_decode_base64() {
 #[test]
 fn placeholder_matching_preserves_the_path_restriction() {
     let mut injections = fill("some-user");
-    injections[0].rules = vec![crate::policy_schema::HttpRequestMatch {
-        path: Some("/allowed".into()),
-        method: None,
-    }];
+    for injection in &mut injections {
+        injection.rules = vec![crate::policy_schema::HttpRequestMatch {
+            path: Some("/allowed".into()),
+            method: None,
+        }];
+    }
     let head = request("/elsewhere", Some(&format!("Bearer {PLACEHOLDER}")));
     assert_eq!(
         authorizations(&inject_headers(&head, &injections)),
@@ -368,4 +370,47 @@ fn a_bare_authorization_placeholder_is_filled() {
         )),
         ["lin_api_own"]
     );
+}
+
+#[test]
+fn a_matching_placeholder_can_arrive_under_another_authorization_scheme() {
+    let mut injections = fill("some-user");
+    injections.truncate(1);
+    for value in [
+        basic("x-access-token", PLACEHOLDER),
+        format!("token {PLACEHOLDER}"),
+    ] {
+        assert_eq!(
+            authorizations(&inject_headers(&request("/", Some(&value)), &injections)),
+            [format!("Bearer {LOGIN}")]
+        );
+    }
+}
+
+#[test]
+fn an_explicit_matching_scheme_wins_in_either_declaration_order() {
+    {
+        let mut injections = fill("some-user");
+        for _ in 0..2 {
+            for value in [
+                basic("ignored", PLACEHOLDER),
+                format!("Bearer {PLACEHOLDER}"),
+            ] {
+                let head = request("/", Some(&value));
+                let selected = matching_injections(&head, &injections);
+                assert_eq!(selected.len(), 1);
+                let expected = if value.starts_with("Basic ") {
+                    basic("some-user", LOGIN)
+                } else {
+                    format!("Bearer {LOGIN}")
+                };
+                assert_eq!(selected[0].value, expected);
+                assert_eq!(
+                    authorizations(&inject_headers(&head, &injections)),
+                    [expected]
+                );
+            }
+            injections.reverse();
+        }
+    }
 }
