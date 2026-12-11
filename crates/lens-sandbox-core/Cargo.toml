@@ -91,6 +91,10 @@ name = "dns_stub_over_udp"
 required-features = ["proxy"]
 
 [[test]]
+name = "header_body_over_http"
+required-features = ["proxy"]
+
+[[test]]
 name = "supervisor_lookup_over_the_cage"
 required-features = ["proxy"]
 
