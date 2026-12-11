@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -1416,6 +1416,10 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
         let mut unarmed_domains: Vec<String> = Vec::new();
         let mut header_count = 0;
 
+        let owned_placeholders: HashSet<&str> = credentials
+            .iter()
+            .filter_map(|credential| credential.placeholder.as_deref())
+            .collect();
         for cred in &credentials {
             let mut apply = CredentialApply {
                 injection_map: &mut injection_map,
@@ -1444,7 +1448,10 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
                         crate::policy_schema::CredentialInjection::Header { .. }
                     )
                 {
-                    for token in answered_access_tokens(cred) {
+                    for token in answered_access_tokens(cred)
+                        .into_iter()
+                        .filter(|token| !owned_placeholders.contains(token))
+                    {
                         apply_injection(&cred.id, Some(token), inj, &mut apply);
                     }
                 }
@@ -5260,6 +5267,11 @@ mod tests {
                 "refreshToken": "placeholder-refresh",
                 "accessToken": "placeholder-access",
                 "expiresIn": 3600
+            }, {
+                "injectionType": "header",
+                "domain": "api.example.com",
+                "header": "Authorization",
+                "value": "Bearer refresher-secret"
             }]
         });
         let access = serde_json::json!({
@@ -5283,6 +5295,13 @@ mod tests {
             .await;
             assert!(matches!(result, PolicyResult::Ok(_)));
 
+            let map = state.credential_injections.read().unwrap();
+            let head = "GET / HTTP/1.1\r\nAuthorization: Bearer placeholder-access";
+            assert_eq!(
+                crate::mitm::inject_headers(head, &map["api.example.com"]),
+                "GET / HTTP/1.1\r\nAuthorization: Bearer real-access\r\nConnection: close",
+                "an answered alias must never take another credential's own marker"
+            );
             let index = state.placeholder_index.read().unwrap();
             assert_eq!(
                 index.get("placeholder-access").map(String::as_str),
