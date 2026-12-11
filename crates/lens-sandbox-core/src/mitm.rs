@@ -2392,7 +2392,9 @@ fn filled_header(line: &str, inj: &CredentialInjection) -> Option<String> {
         return None;
     }
     let value = value.trim();
-    let matches = if name.trim().eq_ignore_ascii_case("authorization") {
+    let matches = if name.trim().eq_ignore_ascii_case("authorization") && value == placeholder {
+        true
+    } else if name.trim().eq_ignore_ascii_case("authorization") {
         let (scheme, token) = value.split_once(' ')?;
         let (rendered_scheme, _) = inj.value.split_once(' ')?;
         if !scheme.eq_ignore_ascii_case(rendered_scheme) {
