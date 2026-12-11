@@ -348,3 +348,24 @@ fn placeholder_matching_preserves_the_path_restriction() {
         [format!("Bearer {PLACEHOLDER}")]
     );
 }
+
+#[test]
+fn a_bare_authorization_placeholder_is_filled() {
+    let mut injections = fill("some-user");
+    injections.truncate(1);
+    injections[0].value = "lin_api_real".into();
+    assert_eq!(
+        authorizations(&inject_headers(
+            &request("/", Some(PLACEHOLDER)),
+            &injections
+        )),
+        ["lin_api_real"]
+    );
+    assert_eq!(
+        authorizations(&inject_headers(
+            &request("/", Some("lin_api_own")),
+            &injections
+        )),
+        ["lin_api_own"]
+    );
+}
