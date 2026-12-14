@@ -958,6 +958,7 @@ mod tests {
                             rules: Vec::new(),
                             binaries: None,
                             refusal: None,
+                            id: None,
                         }],
                         tcp: vec![TcpEgressRule {
                             match_pattern: "db.internal:5432".into(),

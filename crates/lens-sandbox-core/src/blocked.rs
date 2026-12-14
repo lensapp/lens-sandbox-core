@@ -54,11 +54,21 @@ pub(crate) enum BlockReason {
     InstanceMetadata,
     /// The request is one of a `deny` rule's refused calls (see
     /// [`crate::refused_call`]); `note`, from the rule's refusal, says whose,
-    /// and `unchecked` why the line that refused it could not check it.
+    /// `unchecked` why the line that refused it could not check it, and `by`
+    /// which line refused it, for the audit alone.
     RefusedCall {
         note: Option<String>,
         unchecked: Option<crate::refused_call::CouldNotCheck>,
+        by: Option<RefusingLine>,
     },
+}
+
+/// The line of a refused-calls rule that refused a request: the rule's id when
+/// the embedder gave one, and the line's index among the rule's lines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RefusingLine {
+    pub(crate) rule: Option<String>,
+    pub(crate) line: usize,
 }
 
 impl BlockReason {
@@ -87,34 +97,44 @@ impl BlockReason {
                 RefusalReason::ConnectorElsewhere => Self::ConnectorElsewhere {
                     note: refusal.note.clone(),
                 },
-                RefusalReason::RefusedCall => Self::refused_call(Some(refusal), None),
+                RefusalReason::RefusedCall => Self::refused_call(Some(refusal), None, None),
             },
         }
     }
 
     /// The refusal of a request a refused-calls rule covers, with the note of
-    /// the rule's refusal when it gives one, and why the line could not check
-    /// the request when it could not.
+    /// the rule's refusal when it gives one, the line that refused it, and why
+    /// the line could not check the request when it could not.
     pub(crate) fn refused_call(
         refusal: Option<&crate::policy_schema::Refusal>,
+        by: Option<RefusingLine>,
         unchecked: Option<crate::refused_call::CouldNotCheck>,
     ) -> Self {
         Self::RefusedCall {
             note: refusal.map(|refusal| refusal.note.clone()),
             unchecked,
+            by,
         }
     }
 
     /// The audit metadata of this refusal: its code, and for a refused call
-    /// that could not check the request, the code of why.
+    /// the code of why it could not check the request, if so, and the rule id
+    /// and line that refused it.
     pub(crate) fn audit_metadata(&self) -> serde_json::Value {
-        match self {
-            Self::RefusedCall {
-                unchecked: Some(unchecked),
-                ..
-            } => serde_json::json!({ "reason": self.code(), "unchecked": unchecked.code() }),
-            _ => serde_json::json!({ "reason": self.code() }),
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("reason".to_string(), self.code().into());
+        if let Self::RefusedCall { unchecked, by, .. } = self {
+            if let Some(unchecked) = unchecked {
+                metadata.insert("unchecked".to_string(), unchecked.code().into());
+            }
+            if let Some(RefusingLine { rule, line }) = by {
+                if let Some(rule) = rule {
+                    metadata.insert("rule".to_string(), rule.as_str().into());
+                }
+                metadata.insert("line".to_string(), (*line).into());
+            }
         }
+        metadata.into()
     }
 
     /// The sentence the body adds after the reason when a refused call could
@@ -535,6 +555,7 @@ pub(crate) mod tests {
                 BlockReason::RefusedCall {
                     note: None,
                     unchecked: None,
+                    by: None,
                 },
                 "refused-call",
             ),
@@ -549,7 +570,7 @@ pub(crate) mod tests {
     fn a_refused_call_names_its_request_and_says_a_note_only_when_given() {
         let bare = String::from_utf8(response(
             None,
-            BlockReason::refused_call(None, None),
+            BlockReason::refused_call(None, None, None),
             "POST",
             "sts.amazonaws.com:443",
             "/?Action=AssumeRole",
@@ -560,6 +581,7 @@ pub(crate) mod tests {
             BlockReason::RefusedCall {
                 note: None,
                 unchecked: None,
+                by: None,
             },
             "Blocked by sandbox egress policy: POST sts.amazonaws.com/ (reason: refused-call). \
              This is not a response from sts.amazonaws.com.",
@@ -592,6 +614,7 @@ pub(crate) mod tests {
         };
         let block = BlockReason::refused_call(
             Some(&refusal),
+            None,
             Some(crate::refused_call::CouldNotCheck::Body(
                 crate::refused_call::UnreadBody::Compressed,
             )),
@@ -615,9 +638,72 @@ pub(crate) mod tests {
              This is not a response from api.github.com."
         );
         assert_eq!(
-            BlockReason::refused_call(None, None).audit_metadata(),
+            BlockReason::refused_call(None, None, None).audit_metadata(),
             serde_json::json!({ "reason": "refused-call" })
         );
+    }
+
+    fn refused_by(rule: Option<&str>, line: usize) -> BlockReason {
+        BlockReason::refused_call(
+            None,
+            Some(RefusingLine {
+                rule: rule.map(str::to_string),
+                line,
+            }),
+            None,
+        )
+    }
+
+    #[test]
+    fn a_refused_call_audit_names_the_rule_id_and_the_line_that_refused_it() {
+        assert_eq!(
+            refused_by(Some("acme-mint-keys"), 1).audit_metadata(),
+            serde_json::json!({ "reason": "refused-call", "rule": "acme-mint-keys", "line": 1 })
+        );
+    }
+
+    #[test]
+    fn a_refused_call_audit_of_a_rule_without_an_id_names_only_the_line() {
+        assert_eq!(
+            refused_by(None, 0).audit_metadata(),
+            serde_json::json!({ "reason": "refused-call", "line": 0 })
+        );
+    }
+
+    #[test]
+    fn a_refused_call_that_could_not_check_names_why_and_its_line() {
+        let block = BlockReason::refused_call(
+            None,
+            Some(RefusingLine {
+                rule: Some("acme-mint-keys".to_string()),
+                line: 2,
+            }),
+            Some(crate::refused_call::CouldNotCheck::Body(
+                crate::refused_call::UnreadBody::Compressed,
+            )),
+        );
+        assert_eq!(
+            block.audit_metadata(),
+            serde_json::json!({
+                "reason": "refused-call",
+                "unchecked": "body_compressed",
+                "rule": "acme-mint-keys",
+                "line": 2,
+            })
+        );
+    }
+
+    #[test]
+    fn a_refused_call_response_never_carries_its_rule_id() {
+        let text = String::from_utf8(response(
+            None,
+            refused_by(Some("acme-mint-keys"), 1),
+            "POST",
+            "api.example:443",
+            "/v1/keys",
+        ))
+        .unwrap();
+        assert!(!text.contains("acme-mint-keys"), "{text}");
     }
 
     #[test]

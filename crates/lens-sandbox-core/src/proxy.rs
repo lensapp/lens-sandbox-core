@@ -522,9 +522,18 @@ pub(crate) fn refused_call(
     match crate::refused_call::check(&policy.routes, target_host, scheme, &request, body) {
         crate::refused_call::Decision::Pass => RefusedCall::Pass,
         crate::refused_call::Decision::NeedsBody => RefusedCall::NeedsBody,
-        crate::refused_call::Decision::Refuse { rule, unchecked } => RefusedCall::Refuse(
-            crate::blocked::BlockReason::refused_call(rule.refusal.as_ref(), unchecked),
-        ),
+        crate::refused_call::Decision::Refuse {
+            rule,
+            line,
+            unchecked,
+        } => RefusedCall::Refuse(crate::blocked::BlockReason::refused_call(
+            rule.refusal.as_ref(),
+            Some(crate::blocked::RefusingLine {
+                rule: rule.id.clone(),
+                line,
+            }),
+            unchecked,
+        )),
     }
 }
 
@@ -3413,6 +3422,7 @@ async fn raw_verdict_admits(
             Err(crate::blocked::BlockReason::RefusedCall {
                 note: Some(TCP_LIFTS_NOTE.to_string()),
                 unchecked: None,
+                by: None,
             })
         }
         Verdict::Deny => {
@@ -5462,6 +5472,7 @@ pub(crate) mod tests {
             scheme: None,
             binaries: Some(vec![std::path::PathBuf::from("/usr/bin/curl")]),
             refusal: None,
+            id: None,
         }];
 
         let curl = crate::peer_process::PeerProcess {
@@ -6144,6 +6155,7 @@ pub(crate) mod tests {
                 scheme: None,
                 binaries: None,
                 refusal: None,
+                id: None,
             },
         ];
         pin_dns_answers(&state, &[ip], "db.example.com", 300, 0);
@@ -6175,6 +6187,7 @@ pub(crate) mod tests {
                 scheme: None,
                 binaries: None,
                 refusal: None,
+                id: None,
             },
             fqdn_rule("db.example.com", 5432, Verdict::Deny),
         ];
@@ -6972,6 +6985,7 @@ pub(crate) mod tests {
                 scheme: None,
                 binaries: None,
                 refusal: None,
+                id: None,
             });
     }
 
@@ -7005,6 +7019,7 @@ pub(crate) mod tests {
                 scheme: None,
                 binaries: None,
                 refusal: None,
+                id: None,
             });
     }
 
@@ -7035,6 +7050,7 @@ pub(crate) mod tests {
                 scheme: None,
                 binaries: None,
                 refusal: None,
+                id: None,
             });
     }
 
@@ -7097,6 +7113,7 @@ pub(crate) mod tests {
                 scheme: None,
                 binaries: None,
                 refusal: None,
+                id: None,
             });
     }
 
@@ -7400,6 +7417,7 @@ pub(crate) mod tests {
                 scheme: None,
                 binaries: None,
                 refusal: None,
+                id: None,
             });
     }
 
@@ -7434,6 +7452,7 @@ pub(crate) mod tests {
                 scheme: None,
                 binaries: None,
                 refusal: None,
+                id: None,
             });
         let fake_upstream = tokio::spawn(async move {
             let (mut conn, _) = listener.accept().await.unwrap();
@@ -7500,6 +7519,7 @@ pub(crate) mod tests {
             scheme: None,
             binaries: None,
             refusal: None,
+            id: None,
         }];
         tokio::spawn(async move {
             while let Ok((mut conn, _)) = listener.accept().await {
@@ -7780,6 +7800,7 @@ pub(crate) mod tests {
             scheme,
             binaries: None,
             refusal: None,
+            id: None,
         };
         let (outer, _outer_rx) = test_state();
         {
@@ -8415,6 +8436,7 @@ pub(crate) mod tests {
             scheme: None,
             binaries: Some(vec![std::path::PathBuf::from("/usr/bin/curl")]),
             refusal: None,
+            id: None,
         }];
         assert_blocked(
             &plain_http_answer(&state).await,
@@ -9547,6 +9569,7 @@ pub(crate) mod tests {
             scheme: None,
             binaries: Some(vec![std::path::PathBuf::from("/usr/bin/curl")]),
             refusal: None,
+            id: None,
         }];
         let (client, server) = socket_pair().await;
         let state_for_handler = state.clone();
@@ -9752,6 +9775,7 @@ pub(crate) mod tests {
             scheme: None,
             binaries: Some(vec![std::path::PathBuf::from("/usr/bin/curl")]),
             refusal: None,
+            id: None,
         }];
         assert_blocked(
             &transparent_tls_answer(&state).await,
@@ -9952,6 +9976,7 @@ pub(crate) mod tests {
             scheme: None,
             binaries: Some(vec![std::path::PathBuf::from("/usr/bin/curl")]),
             refusal: None,
+            id: None,
         }];
         refused_connect_sending(&state, GET_A_B).await;
         assert_eq!(
@@ -10002,6 +10027,7 @@ pub(crate) mod tests {
                     scheme: None,
                     binaries: Some(vec![std::path::PathBuf::from("/usr/bin/curl")]),
                     refusal: None,
+                    id: None,
                 }];
             }
             let (stream, handler) = transparent_tls_connection(&state).await;
@@ -11412,6 +11438,7 @@ pub(crate) mod tests {
                 scheme: None,
                 binaries: None,
                 refusal: None,
+                id: None,
             },
         );
         assert_blocked(
@@ -11471,6 +11498,7 @@ pub(crate) mod tests {
                 scheme: None,
                 binaries: None,
                 refusal: None,
+                id: None,
             });
     }
 

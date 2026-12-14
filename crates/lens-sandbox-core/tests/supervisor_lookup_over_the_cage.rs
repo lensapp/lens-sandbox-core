@@ -101,6 +101,7 @@ fn fenced_state() -> Arc<ProxyState> {
         scheme: None,
         binaries: Some(vec![PathBuf::from(FENCED_BINARY)]),
         refusal: None,
+        id: None,
     }];
     state
 }

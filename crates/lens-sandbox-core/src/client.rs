@@ -1961,6 +1961,7 @@ mod tests {
                             rules: Vec::new(),
                             binaries: None,
                             refusal: None,
+                            id: None,
                         }],
                         tcp: Vec::new(),
                         udp: Vec::new(),

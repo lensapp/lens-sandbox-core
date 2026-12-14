@@ -890,6 +890,13 @@
             "null"
           ]
         },
+        "id": {
+          "description": "The embedder's name for this rule. The audit event of a call it refuses\nrepeats it as `metadata.rule`; no response to the workload carries it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "match": {
           "description": "Domain pattern, wildcard (*.github.com), CIDR (10.0.0.0/8), or host:port.",
           "type": "string"
