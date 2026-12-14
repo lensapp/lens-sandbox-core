@@ -166,6 +166,7 @@ async fn a_refused_call_is_refused_on_a_host_whose_allow_terminates_nothing() {
         crate::blocked::BlockReason::RefusedCall {
             note: None,
             unchecked: None,
+            by: None,
         },
         REFUSED_LINE,
     );
@@ -589,4 +590,72 @@ async fn a_bodiless_request_with_a_content_encoding_goes_on() {
     let seen = served.await.unwrap();
     assert!(seen.starts_with("GET /v1/items HTTP/1.1\r\n"), "{seen}");
     assert!(refusal_audits(&mut audits).is_empty());
+}
+
+/// The audit metadata of the refused call `head` under one refused-calls rule
+/// of `HOST` with `id`, through the door's check and its audit.
+fn refused_call_audit(id: Option<&str>, head: &str) -> serde_json::Value {
+    let (state, mut audits) = test_state();
+    let mut rule = serde_json::json!({
+        "match": HOST,
+        "verdict": "deny",
+        "transport": "direct",
+        "rules": [
+            { "method": "POST", "path": "/v1/keys" },
+            { "headers": { "X-Op": "mint*" } },
+        ]
+    });
+    if let Some(id) = id {
+        rule["id"] = serde_json::json!(id);
+    }
+    let routes = crate::routing::parse_proxy_routes(&serde_json::json!([rule])).unwrap();
+    apply_network_policy(
+        &state,
+        NetworkPolicy {
+            routes,
+            ..Default::default()
+        },
+    );
+    let RefusedCall::Refuse(block) = refused_call(
+        &state,
+        TARGET,
+        Scheme::Https,
+        head,
+        crate::refused_call::Body::NotRead,
+    ) else {
+        panic!("{head} is a refused call");
+    };
+    let seen = crate::blocked::SeenRequest {
+        method: "GET".to_string(),
+        path: "/v1/other".to_string(),
+    };
+    emit_refused_https(
+        &state,
+        TARGET,
+        &block,
+        Some(&seen),
+        &crate::peer_process::ActorContext::unattributed(),
+    );
+    let events = refusal_audits(&mut audits);
+    assert_eq!(events.len(), 1, "{events:?}");
+    events[0]["metadata"].clone()
+}
+
+const MINT_BY_HEADER: &str =
+    "GET /v1/other HTTP/1.1\r\nHost: api.example.test\r\nX-Op: minting\r\n\r\n";
+
+#[test]
+fn a_refused_call_audit_names_the_id_and_the_line_of_the_rule_that_refused_it() {
+    assert_eq!(
+        refused_call_audit(Some("acme-mint-keys"), MINT_BY_HEADER),
+        serde_json::json!({ "reason": "refused-call", "rule": "acme-mint-keys", "line": 1 })
+    );
+}
+
+#[test]
+fn a_refused_call_audit_of_a_rule_without_an_id_names_only_its_line() {
+    assert_eq!(
+        refused_call_audit(None, MINT_BY_HEADER),
+        serde_json::json!({ "reason": "refused-call", "line": 1 })
+    );
 }

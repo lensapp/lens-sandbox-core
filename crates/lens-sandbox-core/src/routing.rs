@@ -34,6 +34,8 @@ pub struct RouteRule {
     /// What the client is told when this rule denies it; `None` is
     /// `policy-deny`. Only a checked `deny` rule of `egress.http` carries one.
     pub refusal: Option<crate::policy_schema::Refusal>,
+    /// The embedder's name for this rule, which only the audit repeats.
+    pub id: Option<String>,
 }
 
 /// In the raw tables (`egress.tcp`), `Domain` and `Cidr` are the explicit
@@ -162,6 +164,7 @@ impl TryFrom<crate::policy_schema::RouteRule> for RouteRule {
             scheme: raw.scheme,
             binaries,
             refusal: raw.refusal,
+            id: raw.id,
         })
     }
 }
@@ -197,6 +200,7 @@ fn refused_calls_rule(
         scheme: raw.scheme,
         binaries: None,
         refusal: raw.refusal,
+        id: raw.id,
     })
 }
 
@@ -415,6 +419,7 @@ fn parse_port_scoped_egress(
             scheme: None,
             binaries,
             refusal: None,
+            id: None,
         });
     }
     Ok(out)
@@ -1967,6 +1972,24 @@ mod tests {
         assert_eq!(routes[2].verdict, Verdict::Deny);
         assert!(matches!(routes[0].matcher, RouteMatcher::Cidr(_)));
         assert!(matches!(routes[1].matcher, RouteMatcher::Domain(_)));
+    }
+
+    #[test]
+    fn a_route_rule_carries_the_id_its_embedder_gives_it() {
+        let routes = parse_routes(
+            r#"[{
+                "match": "api.example",
+                "verdict": "deny",
+                "transport": "direct",
+                "id": "acme-mint-keys",
+                "rules": [{"method": "POST"}]
+            }, {"match": "*.example", "verdict": "allow", "transport": "direct", "id": "acme-all"},
+               {"match": "other.example", "verdict": "allow", "transport": "direct"}]"#,
+        )
+        .unwrap();
+        assert_eq!(routes[0].id.as_deref(), Some("acme-mint-keys"));
+        assert_eq!(routes[1].id.as_deref(), Some("acme-all"));
+        assert_eq!(routes[2].id, None);
     }
 
     #[test]

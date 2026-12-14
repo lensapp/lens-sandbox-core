@@ -125,6 +125,7 @@ fn state_with_allow(patterns: &[&str]) -> Arc<ProxyState> {
             scheme: None,
             binaries: None,
             refusal: None,
+            id: None,
         })
         .collect();
     state.policy.write().unwrap().routes = rules;

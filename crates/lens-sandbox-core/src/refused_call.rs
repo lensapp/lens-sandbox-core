@@ -239,10 +239,11 @@ pub(crate) enum Decision<'r> {
     Pass,
     /// A line whose other fields match reads the body, which is not read yet.
     NeedsBody,
-    /// A line of `rule` refuses it; `unchecked` when the line could not read
-    /// what it needs.
+    /// The line of `rule` at index `line` refuses it; `unchecked` when the
+    /// line could not read what it needs.
     Refuse {
         rule: &'r RouteRule,
+        line: usize,
         unchecked: Option<CouldNotCheck>,
     },
 }
@@ -263,22 +264,24 @@ pub(crate) fn check<'r>(
         is_refused_calls(rule) && crate::routing::rule_covers_target(rule, host, Some(scheme))
     });
     for rule in covering {
-        for line in rule
+        for (index, line) in rule
             .http_rules
             .iter()
-            .filter(|line| line_covers(line, request))
+            .enumerate()
+            .filter(|(_, line)| line_covers(line, request))
         {
             match body_covers(line, request, body) {
                 Covers::Yes => {
                     return Decision::Refuse {
                         rule,
+                        line: index,
                         unchecked: None,
                     };
                 }
                 Covers::No => {}
                 Covers::NeedsBody => needs_body = true,
                 Covers::Unchecked(reason) => {
-                    unchecked.get_or_insert((rule, reason));
+                    unchecked.get_or_insert((rule, index, reason));
                 }
             }
         }
@@ -287,8 +290,9 @@ pub(crate) fn check<'r>(
         return Decision::NeedsBody;
     }
     match unchecked {
-        Some((rule, reason)) => Decision::Refuse {
+        Some((rule, line, reason)) => Decision::Refuse {
             rule,
+            line,
             unchecked: Some(reason),
         },
         None => Decision::Pass,
@@ -1054,6 +1058,42 @@ mod tests {
             { "path": "/token" },
         ]);
         assert_eq!(refused(&decide(both, FORM_POST, Body::NotRead)), Some(None));
+    }
+
+    fn refusing_line(verdict: &Decision<'_>) -> Option<usize> {
+        match verdict {
+            Decision::Refuse { line, .. } => Some(*line),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_refused_call_names_the_line_of_its_rule_that_refused_it() {
+        let lines = serde_json::json!([
+            { "method": "GET" },
+            { "path": "/token" },
+        ]);
+        assert_eq!(
+            refusing_line(&decide(lines, FORM_POST, Body::NotRead)),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn a_refused_call_that_could_not_check_names_the_line_that_could_not() {
+        let lines = serde_json::json!([
+            { "method": "GET" },
+            { "path": "/v1" },
+            { "method": "POST", "json": { "a": "b" } },
+        ]);
+        assert_eq!(
+            refusing_line(&decide(
+                lines,
+                FORM_POST,
+                Body::Unreadable(UnreadBody::Compressed)
+            )),
+            Some(2)
+        );
     }
 
     #[test]
