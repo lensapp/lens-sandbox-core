@@ -523,8 +523,9 @@ pub struct RouteRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
 
-    /// The embedder's name for this rule. The audit event of a call it refuses
-    /// repeats it as `metadata.rule`; no response to the workload carries it.
+    /// The embedder's name for this rule. Only a `deny` rule with `rules` uses
+    /// it: the audit event of a call one of its lines refuses repeats it as
+    /// `metadata.rule`. Every other rule ignores it, and no response carries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 }

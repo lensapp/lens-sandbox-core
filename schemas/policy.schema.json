@@ -891,7 +891,7 @@
           ]
         },
         "id": {
-          "description": "The embedder's name for this rule. The audit event of a call it refuses\nrepeats it as `metadata.rule`; no response to the workload carries it.",
+          "description": "The embedder's name for this rule. Only a `deny` rule with `rules` uses\nit: the audit event of a call one of its lines refuses repeats it as\n`metadata.rule`. Every other rule ignores it, and no response carries it.",
           "type": [
             "string",
             "null"
