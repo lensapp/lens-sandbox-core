@@ -9,8 +9,9 @@
 //! as the last change to the head.
 //!
 //! Body handling:
-//! - **S3**: always `UNSIGNED-PAYLOAD` → the body streams through unread, so
-//!   large uploads pass without memory pressure.
+//! - **S3**: `UNSIGNED-PAYLOAD`, or `STREAMING-UNSIGNED-PAYLOAD-TRAILER` for an
+//!   `aws-chunked` upload with a checksum trailer → the body streams through
+//!   unread, so large uploads pass without memory pressure.
 //! - **Non-S3**: the body is buffered up to [`MAX_SIGNED_BODY_BYTES`] and its
 //!   SHA-256 signed. Over the cap → `413`. `Transfer-Encoding: chunked` → `411`.
 
@@ -29,6 +30,8 @@ use crate::http_body::BodyFraming;
 /// Non-S3 body buffer cap. JSON API payloads (DynamoDB, Lambda, SQS, …) are
 /// typically KB; 1 MiB is plenty of headroom without risking memory exhaustion.
 pub const MAX_SIGNED_BODY_BYTES: usize = 1_048_576;
+
+const UNSIGNED_TRAILER: &str = "STREAMING-UNSIGNED-PAYLOAD-TRAILER";
 
 /// Owns the real keys the placeholder signatures stand for, and the domains
 /// whose requests are re-signed with them.
@@ -158,6 +161,8 @@ impl PendingSignature {
             BodyMode::Signed {
                 sha256_hex: hex::encode(Sha256::digest(body)),
             }
+        } else if parsed.find_header("x-amz-content-sha256") == Some(UNSIGNED_TRAILER) {
+            BodyMode::UnsignedTrailer
         } else {
             BodyMode::Unsigned
         };
@@ -408,6 +413,7 @@ pub(crate) fn verify_signature(
 
     let body_mode = match parsed.find_header("x-amz-content-sha256") {
         Some("UNSIGNED-PAYLOAD") => BodyMode::Unsigned,
+        Some(UNSIGNED_TRAILER) => BodyMode::UnsignedTrailer,
         Some(hex_digest) => BodyMode::Signed {
             sha256_hex: hex_digest.to_string(),
         },

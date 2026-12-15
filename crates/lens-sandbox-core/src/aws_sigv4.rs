@@ -40,6 +40,11 @@ pub enum BodyMode {
     /// verification — we can then stream the body through without buffering.
     /// S3 accepts this; most other services don't.
     Unsigned,
+
+    /// `X-Amz-Content-Sha256: STREAMING-UNSIGNED-PAYLOAD-TRAILER`. An S3
+    /// `aws-chunked` body with unsigned chunks and its checksum in a trailer,
+    /// so it streams through unread like [`Unsigned`](Self::Unsigned).
+    UnsignedTrailer,
 }
 
 /// Errors produced while re-signing.
@@ -184,6 +189,7 @@ pub fn resign_request(
     let body = match &req.body_mode {
         BodyMode::Signed { sha256_hex } => SignableBody::Precomputed(sha256_hex.clone()),
         BodyMode::Unsigned => SignableBody::UnsignedPayload,
+        BodyMode::UnsignedTrailer => SignableBody::StreamingUnsignedPayloadTrailer,
     };
 
     let header_refs: Vec<(&str, &str)> = req
