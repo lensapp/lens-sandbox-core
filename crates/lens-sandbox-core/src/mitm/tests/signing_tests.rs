@@ -35,7 +35,8 @@ struct HarnessRequest<'a> {
     uri: &'a str,
     body: &'a [u8],
     service: &'a str,
-    signed_with_unsigned_payload: bool,
+    /// `None` signs the SHA-256 of `body`.
+    body_mode: Option<BodyMode>,
     extra_signed: &'a [(String, String)],
     hostname: &'static str,
     region: &'a str,
@@ -48,7 +49,7 @@ impl Default for HarnessRequest<'_> {
             uri: "/my-bucket?list-type=2",
             body: b"",
             service: "s3",
-            signed_with_unsigned_payload: true,
+            body_mode: Some(BodyMode::Unsigned),
             extra_signed: &[],
             hostname: TEST_HOSTNAME,
             region: "us-east-1",
@@ -61,13 +62,9 @@ impl Default for HarnessRequest<'_> {
 fn sandbox_signed_request(spec: &HarnessRequest<'_>) -> Vec<u8> {
     let mut headers = vec![("host".to_string(), spec.hostname.to_string())];
     headers.extend(spec.extra_signed.iter().cloned());
-    let body_mode = if spec.signed_with_unsigned_payload {
-        BodyMode::Unsigned
-    } else {
-        BodyMode::Signed {
-            sha256_hex: hex::encode(Sha256::digest(spec.body)),
-        }
-    };
+    let body_mode = spec.body_mode.clone().unwrap_or_else(|| BodyMode::Signed {
+        sha256_hex: hex::encode(Sha256::digest(spec.body)),
+    });
     let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
     let req = ResignRequest {
         method: spec.method,
@@ -235,7 +232,7 @@ async fn a_non_s3_body_is_buffered_and_signed_with_its_sha256() {
             uri: "/",
             body,
             service: "dynamodb",
-            signed_with_unsigned_payload: false,
+            body_mode: None,
             ..Default::default()
         },
         vec![],
@@ -268,7 +265,7 @@ async fn a_service_specific_header_stays_inside_the_signature() {
             uri: "/",
             body: b"{\"TableName\":\"demo\"}",
             service: "dynamodb",
-            signed_with_unsigned_payload: false,
+            body_mode: None,
             extra_signed: &extra_signed,
             ..Default::default()
         },
@@ -527,7 +524,7 @@ async fn a_request_that_declares_no_length_is_signed_for_an_empty_body() {
         method: "GET",
         uri: "/",
         service: "ec2",
-        signed_with_unsigned_payload: false,
+        body_mode: None,
         ..Default::default()
     };
     let request = String::from_utf8(sandbox_signed_request(&spec))
@@ -554,7 +551,7 @@ async fn a_body_a_rule_already_read_is_the_body_that_is_signed() {
             uri: "/graphql",
             body: QUERY.as_bytes(),
             service: "appsync",
-            signed_with_unsigned_payload: false,
+            body_mode: None,
             ..Default::default()
         },
         appsync_query_rule(),
@@ -574,7 +571,7 @@ async fn a_request_its_rules_refuse_is_never_signed_or_sent() {
         uri: "/graphql",
         body: MUTATION.as_bytes(),
         service: "appsync",
-        signed_with_unsigned_payload: false,
+        body_mode: None,
         ..Default::default()
     });
     let (state, audit_rx) = signing_state(TEST_HOSTNAME);
@@ -648,6 +645,46 @@ async fn mock_aws_validates_a_re_signed_s3_signature() {
 }
 
 #[tokio::test]
+async fn an_s3_upload_with_a_checksum_trailer_keeps_its_aws_chunked_body() {
+    // The default upload of current SDKs: an `aws-chunked` body with unsigned
+    // chunks and the checksum in a trailer. Re-signed as `UNSIGNED-PAYLOAD`,
+    // S3 refuses the body as invalid `aws-chunked` encoding.
+    let body: &[u8] = b"5\r\nhello\r\n0\r\nx-amz-checksum-crc32:NhCmhg==\r\n\r\n";
+    let extra_signed = vec![
+        ("content-encoding".to_string(), "aws-chunked".to_string()),
+        ("x-amz-decoded-content-length".to_string(), "5".to_string()),
+        (
+            "x-amz-trailer".to_string(),
+            "x-amz-checksum-crc32".to_string(),
+        ),
+    ];
+    let (head, body_seen) = upstream_of(
+        &HarnessRequest {
+            method: "PUT",
+            uri: "/my-bucket/my-object",
+            body,
+            body_mode: Some(BodyMode::UnsignedTrailer),
+            extra_signed: &extra_signed,
+            ..Default::default()
+        },
+        vec![],
+    )
+    .await;
+
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("x-amz-content-sha256: streaming-unsigned-payload-trailer"),
+        "{head}"
+    );
+    assert_eq!(
+        body_seen, body,
+        "the aws-chunked body must reach S3 unchanged"
+    );
+    crate::signing::verify_signature(&head, &body_seen, &real_config())
+        .expect("mock AWS must accept the re-signed upload");
+}
+
+#[tokio::test]
 async fn mock_aws_validates_a_re_signed_dynamodb_signature() {
     let extra_signed = vec![(
         "x-amz-target".to_string(),
@@ -659,7 +696,7 @@ async fn mock_aws_validates_a_re_signed_dynamodb_signature() {
             uri: "/",
             body: b"{\"TableName\":\"demo\"}",
             service: "dynamodb",
-            signed_with_unsigned_payload: false,
+            body_mode: None,
             extra_signed: &extra_signed,
             ..Default::default()
         },
@@ -698,7 +735,7 @@ async fn a_request_keeps_the_region_its_client_signed_for() {
             method: "GET",
             uri: "/",
             service: "ec2",
-            signed_with_unsigned_payload: false,
+            body_mode: None,
             hostname: "ec2.eu-west-1.amazonaws.com",
             region: "eu-west-1",
             ..Default::default()
