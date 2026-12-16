@@ -167,6 +167,7 @@ async fn a_refused_call_is_refused_on_a_host_whose_allow_terminates_nothing() {
             note: None,
             unchecked: None,
             by: None,
+            call: crate::blocked::CallNames::default(),
         },
         REFUSED_LINE,
     );
@@ -616,7 +617,7 @@ fn refused_call_audit(id: Option<&str>, head: &str) -> serde_json::Value {
             ..Default::default()
         },
     );
-    let RefusedCall::Refuse(block) = refused_call(
+    let (_, RefusedCall::Refuse(block)) = refused_call(
         &state,
         TARGET,
         Scheme::Https,
@@ -658,4 +659,261 @@ fn a_refused_call_audit_of_a_rule_without_an_id_names_only_its_line() {
         refused_call_audit(None, MINT_BY_HEADER),
         serde_json::json!({ "reason": "refused-call", "line": 1 })
     );
+}
+
+const AWS_AUTH: &str = "Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261216/us-east-1/sts/aws4_request, SignedHeaders=host, Signature=abc";
+const AWS_FORM: &str = "Content-Type: application/x-www-form-urlencoded";
+
+/// The AWS classifier on `HOST`, an allow for every host, and a refused
+/// `sts:AssumeRole*` by name.
+fn named_policy() -> NetworkPolicy {
+    let routes = crate::routing::parse_proxy_routes(&serde_json::json!([
+        { "match": "*", "verdict": "allow", "transport": "direct" },
+        {
+            "match": HOST,
+            "verdict": "deny",
+            "transport": "direct",
+            "refusal": { "reason": "refused-call", "note": "Refused by mixin aws-cli: calls that return real credentials" },
+            "rules": [{ "call": "sts:AssumeRole*" }]
+        }
+    ]))
+    .unwrap();
+    let classifiers: Vec<crate::policy_schema::CallClassifier> =
+        serde_json::from_value(serde_json::json!([{
+            "source": "mixin aws-cli",
+            "steps": crate::calls::fixtures::aws_steps(HOST),
+        }]))
+        .unwrap();
+    NetworkPolicy {
+        routes,
+        default_verdict: Verdict::Deny,
+        default_transport: Transport::Direct,
+        calls: crate::calls::Classifiers::parse(&classifiers).unwrap(),
+        ..Default::default()
+    }
+}
+
+fn audits_of(audits: &mut mpsc::UnboundedReceiver<String>) -> Vec<serde_json::Value> {
+    let mut events = Vec::new();
+    while let Ok(event) = audits.try_recv() {
+        events.push(serde_json::from_str(&event).unwrap());
+    }
+    events
+}
+
+fn form_post(extra: &str, body: &str) -> String {
+    format!(
+        "POST / HTTP/1.1\r\nHost: {HOST}\r\n{AWS_AUTH}\r\n{AWS_FORM}\r\n{extra}Content-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[tokio::test]
+async fn a_call_refused_by_name_is_shown_by_the_name_that_matched_whatever_the_header_says() {
+    let (state, mut audits, served) = proxy_under(true, named_policy()).await;
+    let answer = through_connect(
+        &state,
+        &form_post(
+            "X-Amz-Target: AWSSecurityTokenServiceV20110615.GetCallerIdentity\r\n",
+            "Action=AssumeRole&Version=2011-06-15",
+        ),
+    )
+    .await;
+    assert_eq!(
+        crate::blocked::tests::parse(&answer).2,
+        "Blocked by sandbox egress policy: sts:AssumeRole to api.example.test \
+         (reason: refused-call). Refused by mixin aws-cli: calls that return real credentials. \
+         This is not a response from api.example.test."
+    );
+    let events = refusal_audits(&mut audits);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["metadata"]["call"], "sts:AssumeRole");
+    assert_eq!(
+        events[0]["metadata"]["calls"],
+        serde_json::json!(["sts:GetCallerIdentity", "sts:AssumeRole"])
+    );
+    assert_not_served(served).await;
+}
+
+#[tokio::test]
+async fn a_compressed_body_a_name_needs_is_refused_by_its_method_and_path_and_says_why() {
+    let (state, mut audits, served) = proxy_under(true, named_policy()).await;
+    let answer = through_connect(
+        &state,
+        &format!(
+            "POST / HTTP/1.1\r\nHost: {HOST}\r\n{AWS_AUTH}\r\n{AWS_FORM}\r\n\
+             Content-Encoding: gzip\r\nContent-Length: 4\r\n\r\nabcd"
+        ),
+    )
+    .await;
+    assert_eq!(
+        crate::blocked::tests::parse(&answer).2,
+        "Blocked by sandbox egress policy: POST api.example.test/ (reason: refused-call). \
+         Could not check it: the body is compressed. \
+         Refused by mixin aws-cli: calls that return real credentials. \
+         This is not a response from api.example.test."
+    );
+    let events = refusal_audits(&mut audits);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["metadata"]["unchecked"], "body_compressed");
+    assert!(events[0]["metadata"].get("call").is_none(), "{events:?}");
+    assert_not_served(served).await;
+}
+
+#[tokio::test]
+async fn a_name_padded_past_the_limit_is_refused_as_not_a_call_name() {
+    let (state, mut audits, served) = proxy_under(true, named_policy()).await;
+    let padded = "A".repeat(crate::calls::MAX_CALL_NAME_BYTES);
+    let answer = through_connect(
+        &state,
+        &format!(
+            "GET /?Action={padded} HTTP/1.1\r\nHost: {HOST}\r\n{AWS_AUTH}\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(
+        answer.contains("Could not check it: the name is not a call name."),
+        "{answer}"
+    );
+    assert_eq!(
+        refusal_audits(&mut audits)[0]["metadata"]["unchecked"],
+        "name_not_call_name"
+    );
+    assert_not_served(served).await;
+}
+
+#[tokio::test]
+async fn a_call_no_refused_call_names_goes_upstream_whole_and_its_audit_names_it() {
+    let (state, mut audits, served) = proxy_under(true, named_policy()).await;
+    let body = "Action=GetCallerIdentity&Version=2011-06-15";
+    let answer = through_connect(&state, &form_post("", body)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(served.await.unwrap().ends_with(body));
+    let events = audits_of(&mut audits);
+    let success = events
+        .iter()
+        .find(|event| event["result"] == "success")
+        .unwrap_or_else(|| panic!("{events:?}"));
+    assert_eq!(success["metadata"]["call"], "sts:GetCallerIdentity");
+    assert_eq!(
+        success["metadata"]["calls"],
+        serde_json::json!(["sts:GetCallerIdentity"])
+    );
+}
+
+#[tokio::test]
+async fn a_call_is_named_before_injection_so_its_name_never_holds_a_credential() {
+    let (state, mut audits, served) = proxy_under(true, named_policy()).await;
+    state.credential_injections.write().unwrap().insert(
+        HOST.to_string(),
+        vec![CredentialInjection {
+            header: "X-Amz-Target".to_string(),
+            value: "S.RealSecretValue".to_string(),
+            body: None,
+            rules: Vec::new(),
+            placeholder: None,
+        }],
+    );
+    let answer = through_connect(
+        &state,
+        &format!(
+            "POST / HTTP/1.1\r\nHost: {HOST}\r\n{AWS_AUTH}\r\n\
+             X-Amz-Target: S.GetCallerIdentity\r\nContent-Length: 0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(served.await.unwrap().contains("S.RealSecretValue"));
+    let events = audits_of(&mut audits);
+    let text = serde_json::to_string(&events).unwrap();
+    assert!(!text.contains("RealSecretValue"), "{text}");
+    let success = events
+        .iter()
+        .find(|event| event["result"] == "success")
+        .unwrap_or_else(|| panic!("{events:?}"));
+    assert_eq!(success["metadata"]["call"], "sts:GetCallerIdentity");
+}
+
+#[tokio::test]
+async fn a_call_refused_by_name_is_refused_on_a_plain_http_request() {
+    let (state, mut audits, served) = proxy_under(false, named_policy()).await;
+    let head = format!(
+        "GET http://{HOST}/?Action=AssumeRole HTTP/1.1\r\nHost: {HOST}\r\n{AWS_AUTH}\r\n\r\n"
+    );
+    let answer = through_plain_http(&state, head, b"").await;
+    assert!(
+        answer.contains("sts:AssumeRole to api.example.test (reason: refused-call)"),
+        "{answer}"
+    );
+    assert_eq!(
+        refusal_audits(&mut audits)[0]["metadata"]["call"],
+        "sts:AssumeRole"
+    );
+    assert_not_served(served).await;
+}
+
+#[tokio::test]
+async fn a_plain_http_call_no_refused_call_names_is_audited_by_its_name() {
+    let (state, mut audits, served) = proxy_under(false, named_policy()).await;
+    let head = format!(
+        "GET http://{HOST}/?Action=GetCallerIdentity HTTP/1.1\r\nHost: {HOST}\r\n{AWS_AUTH}\r\n\r\n"
+    );
+    let answer = through_plain_http(&state, head, b"").await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    served.await.unwrap();
+    let events = audits_of(&mut audits);
+    let success = events
+        .iter()
+        .find(|event| event["result"] == "success")
+        .unwrap_or_else(|| panic!("{events:?}"));
+    assert_eq!(success["metadata"]["call"], "sts:GetCallerIdentity");
+}
+
+/// The AWS classifier on `HOST`, and an allow for `HOST` only for calls
+/// named `sts:Get*`.
+fn allow_by_name_policy() -> NetworkPolicy {
+    NetworkPolicy {
+        routes: crate::routing::parse_proxy_routes(&serde_json::json!([{
+            "match": HOST,
+            "verdict": "allow",
+            "transport": "direct",
+            "tlsTerminate": true,
+            "rules": [{ "call": "sts:Get*" }],
+        }]))
+        .unwrap(),
+        ..named_policy()
+    }
+}
+
+#[tokio::test]
+async fn an_allow_by_name_reads_the_body_its_name_needs_and_sends_it_on_whole() {
+    let (state, _audits, served) = proxy_under(true, allow_by_name_policy()).await;
+    let body = "Action=GetCallerIdentity&Version=2011-06-15";
+    let answer = through_connect(&state, &form_post("", body)).await;
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    assert!(served.await.unwrap().ends_with(body));
+}
+
+#[tokio::test]
+async fn a_body_read_for_a_name_that_could_not_be_read_whole_is_refused_whatever_else_allows_it() {
+    let mut policy = allow_by_name_policy();
+    policy.routes = crate::routing::parse_proxy_routes(&serde_json::json!([{
+        "match": HOST,
+        "verdict": "allow",
+        "transport": "direct",
+        "tlsTerminate": true,
+        "rules": [{ "call": "sts:Get*" }, { "method": "POST" }],
+    }]))
+    .unwrap();
+    let (state, _audits, served) = proxy_under(true, policy).await;
+    let answer = through_connect(
+        &state,
+        &format!(
+            "POST / HTTP/1.1\r\nHost: {HOST}\r\n{AWS_AUTH}\r\n{AWS_FORM}\r\n\
+             Transfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n4\r\nabcd\r\n0\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert_not_served(served).await;
 }

@@ -15,8 +15,8 @@ use crate::peer_process::PeerProcess;
 use crate::policy_schema::{GraphqlMatcher, GraphqlOperationTypeMatcher, McpMatcher, Verdict};
 use crate::proxy::NetworkPolicy;
 use crate::routing::{
-    CONFLICT_REASON, HttpRule, HttpRuleOutcome, RouteOutcome, Scheme, classify_http_request,
-    find_matching_route, normalize_path,
+    CONFLICT_REASON, HttpRule, HttpRuleOutcome, RouteOutcome, Scheme,
+    classify_http_request_for_call, find_matching_route, normalize_path,
 };
 
 /// A request as the proxy reads it.
@@ -84,12 +84,15 @@ pub fn decide(policy: &NetworkPolicy, request: &Request<'_>) -> Decision {
     }
 
     let read = crate::refused_call::ReadRequest::from_head(request.head);
+    let body = crate::refused_call::held_body(request.head, request.body);
+    let call = policy.calls.name(request.destination, &read, body);
     if let crate::refused_call::Decision::Refuse { .. } = crate::refused_call::check(
         &policy.routes,
         request.destination,
         request.scheme,
         &read,
-        crate::refused_call::held_body(request.head, request.body),
+        body,
+        &call,
     ) {
         return deny("a refused call covers this request");
     }
@@ -102,7 +105,7 @@ pub fn decide(policy: &NetworkPolicy, request: &Request<'_>) -> Decision {
     }
 
     let head = RequestHead::parse(request.head, request.scheme);
-    let judged = match judge_rules(rules, &head) {
+    let judged = match judge_rules(rules, &head, &call) {
         Judgment::Decided(decided) => decided,
         Judgment::NeedsBody(needs) => {
             crate::http_body::check_held_body(request.head, request.body.len(), needs.limit)
@@ -264,12 +267,17 @@ pub(crate) enum Judgment<'a> {
     NeedsBody(NeedsBody<'a>),
 }
 
-/// What `rules` make of the request `head` before its body is read.
-pub(crate) fn judge_rules<'a>(rules: &'a [HttpRule], head: &RequestHead<'_>) -> Judgment<'a> {
+/// What `rules` make of the request `head`, whose call is `call`, before its
+/// body is read.
+pub(crate) fn judge_rules<'a>(
+    rules: &'a [HttpRule],
+    head: &RequestHead<'_>,
+    call: &crate::calls::Call,
+) -> Judgment<'a> {
     let upgrade = crate::mitm::is_upgrade_request(head.head);
     let framing = determine_body_framing(head.head);
     let path = normalize_path(head.target.split('?').next().unwrap_or(&head.target));
-    let decided = match classify_http_request(rules, head.method, &path) {
+    let decided = match classify_http_request_for_call(rules, head.method, &path, call) {
         // An upgrade replaces the head this rule judged with a raw pipe, and
         // everything the client then sends would reach the origin judged by
         // nothing. Only a GraphQL rule can go on judging an upgraded connection,
@@ -353,13 +361,14 @@ pub(crate) fn judge_rules<'a>(rules: &'a [HttpRule], head: &RequestHead<'_>) -> 
 pub(crate) async fn judge_rules_reading<'a, C>(
     rules: &'a [HttpRule],
     head: &RequestHead<'_>,
+    call: &crate::calls::Call,
     client: &mut C,
     held: &mut Option<Vec<u8>>,
 ) -> Result<Admitted<'a>, Denied>
 where
     C: AsyncRead + AsyncWrite + Unpin,
 {
-    let needs = match judge_rules(rules, head) {
+    let needs = match judge_rules(rules, head, call) {
         Judgment::Decided(decided) => return decided,
         Judgment::NeedsBody(needs) => needs,
     };
@@ -717,6 +726,7 @@ mod tests {
         let Denied { flag, reason } = judge_rules_reading(
             &policy.routes[0].http_rules,
             &RequestHead::as_sent(&head),
+            &crate::calls::Call::Unnamed,
             &mut near,
             &mut None,
         )
@@ -728,5 +738,135 @@ mod tests {
             "the reason must name the limit so the need is visible: {reason}"
         );
         writer.abort();
+    }
+
+    const STS: &str = "sts.amazonaws.com:443";
+    const AUTH: &str = "Authorization: AWS4-HMAC-SHA256 Credential=LNSPLACEHOLDERAKIDAAAAAAAAAA/20261216/us-east-1/sts/aws4_request, SignedHeaders=host, Signature=abc";
+    const FORM: &str = "Content-Type: application/x-www-form-urlencoded";
+
+    /// The AWS classifier, an allow for AWS, and `refused` on it.
+    fn aws_policy(allow_rules: Value, refused: Value) -> NetworkPolicy {
+        let mut routes = vec![json!({
+            "match": "*.amazonaws.com", "verdict": "allow", "transport": "direct", "rules": allow_rules,
+        })];
+        if refused != json!([]) {
+            routes.push(json!({
+                "match": "*.amazonaws.com", "verdict": "deny", "transport": "direct", "rules": refused,
+            }));
+        }
+        let classifiers: Vec<crate::policy_schema::CallClassifier> =
+            serde_json::from_value(json!([{
+                "source": "mixin aws-cli",
+                "steps": crate::calls::fixtures::aws_steps("*.amazonaws.com"),
+            }]))
+            .unwrap();
+        NetworkPolicy {
+            calls: crate::calls::Classifiers::parse(&classifiers).unwrap(),
+            ..policy(Value::Array(routes))
+        }
+    }
+
+    fn to_sts<'a>(head: &'a str, body: &'a [u8]) -> Request<'a> {
+        Request {
+            destination: STS,
+            ..request(head, body)
+        }
+    }
+
+    #[test]
+    fn a_refused_call_refuses_sts_assume_role_however_it_is_spelled() {
+        let policy = aws_policy(json!([]), json!([{ "call": "sts:AssumeRole*" }]));
+        let form = format!("POST / HTTP/1.1\r\n{AUTH}\r\n{FORM}");
+        let query = format!("GET /?Action=AssumeRole HTTP/1.1\r\n{AUTH}");
+        let both = format!(
+            "POST / HTTP/1.1\r\n{AUTH}\r\n{FORM}\r\nX-Amz-Target: AWSSecurityTokenServiceV20110615.GetCallerIdentity"
+        );
+        let target = format!(
+            "POST / HTTP/1.1\r\n{AUTH}\r\nX-Amz-Target: AWSSecurityTokenServiceV20110615.AssumeRole"
+        );
+        for (head, body) in [
+            (form.as_str(), &b"Action=AssumeRole&Version=2011-06-15"[..]),
+            (query.as_str(), b""),
+            (both.as_str(), b"Action=AssumeRole"),
+            (target.as_str(), b"{}"),
+        ] {
+            assert!(is_denied(&decide(&policy, &to_sts(head, body))), "{head}");
+        }
+        assert_eq!(
+            decide(&policy, &to_sts(&form, b"Action=GetCallerIdentity")),
+            allowed(false)
+        );
+    }
+
+    #[test]
+    fn a_refused_call_refuses_a_compressed_body_or_a_padded_name_it_could_not_check() {
+        let policy = aws_policy(json!([]), json!([{ "call": "sts:AssumeRole*" }]));
+        let gzip = format!("POST / HTTP/1.1\r\n{AUTH}\r\n{FORM}\r\nContent-Encoding: gzip");
+        assert!(is_denied(&decide(&policy, &to_sts(&gzip, b"\x1f\x8b"))));
+        let padded = format!(
+            "GET /?Action={} HTTP/1.1\r\n{AUTH}",
+            "A".repeat(crate::calls::MAX_CALL_NAME_BYTES)
+        );
+        assert!(is_denied(&decide(&policy, &to_sts(&padded, b""))));
+    }
+
+    #[test]
+    fn an_allow_line_that_names_a_call_needs_every_name_to_match() {
+        let policy = aws_policy(json!([{ "call": "sts:Get*" }]), json!([]));
+        let get = format!("POST / HTTP/1.1\r\n{AUTH}\r\n{FORM}");
+        assert_eq!(
+            decide(&policy, &to_sts(&get, b"Action=GetCallerIdentity")),
+            allowed(false)
+        );
+        let both =
+            format!("{get}\r\nX-Amz-Target: AWSSecurityTokenServiceV20110615.GetCallerIdentity");
+        assert!(is_denied(&decide(
+            &policy,
+            &to_sts(&both, b"Action=AssumeRole")
+        )));
+        assert!(is_denied(&decide(&policy, &to_sts("GET / HTTP/1.1", b""))));
+    }
+
+    #[test]
+    fn a_forged_authorization_cannot_name_the_service_the_signer_does_not_use() {
+        let policy = aws_policy(json!([]), json!([{ "call": "sts:AssumeRole*" }]));
+        for authorization in [
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261216/us-east-1/sts/aws4_request, SignedHeaders=host, Signature=abc/evil/aws4_request",
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261216/us-east-1/sts/aws4_request/x/aws4_request, SignedHeaders=host, Signature=abc",
+        ] {
+            let head = format!("GET /?Action=AssumeRole HTTP/1.1\r\n{authorization}");
+            assert!(is_denied(&decide(&policy, &to_sts(&head, b""))), "{head}");
+        }
+    }
+
+    #[test]
+    fn a_comma_joined_header_names_a_call_for_each_element() {
+        let policy = aws_policy(json!([]), json!([{ "call": "sts:AssumeRole*" }]));
+        let head =
+            format!("POST / HTTP/1.1\r\n{AUTH}\r\nX-Amz-Target: S.AssumeRole, S.GetCallerIdentity");
+        assert!(is_denied(&decide(&policy, &to_sts(&head, b"{}"))));
+    }
+
+    #[test]
+    fn a_form_body_with_more_names_than_the_limit_is_refused_at_once() {
+        let policy = aws_policy(json!([]), json!([{ "call": "sts:AssumeRole*" }]));
+        let head = format!("POST / HTTP/1.1\r\n{AUTH}\r\n{FORM}");
+        let body: Vec<String> = (0..200_000).map(|n| format!("Action=A{n}")).collect();
+        let body = body.join("&");
+        assert!(body.len() <= crate::http_body::MAX_REFUSED_CALL_BODY_BYTES);
+        assert!(is_denied(&decide(&policy, &to_sts(&head, body.as_bytes()))));
+    }
+
+    #[test]
+    fn the_classifiers_of_two_sources_on_one_destination_refuse_through_a_refused_call() {
+        let mut policy = aws_policy(json!([]), json!([{ "call": "sts:AssumeRole*" }]));
+        let classifiers: Vec<crate::policy_schema::CallClassifier> = serde_json::from_value(json!([
+            { "source": "mixin aws-cli", "steps": crate::calls::fixtures::aws_steps("*.amazonaws.com") },
+            { "source": "mixin other", "steps": [{ "match": "sts.amazonaws.com", "name": "sts:GetCallerIdentity" }] },
+        ]))
+        .unwrap();
+        policy.calls = crate::calls::Classifiers::parse(&classifiers).unwrap();
+        let head = format!("GET /?Action=GetCallerIdentity HTTP/1.1\r\n{AUTH}");
+        assert!(is_denied(&decide(&policy, &to_sts(&head, b""))));
     }
 }

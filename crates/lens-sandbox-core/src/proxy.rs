@@ -149,6 +149,9 @@ pub struct NetworkPolicy {
     /// policy's tables no longer cover. Living under the same lock as the rules
     /// is what keeps the capture consistent with the rule reads.
     pub generation: u64,
+    /// The classifiers that name the calls of the requests to their
+    /// destinations (`network.calls`).
+    pub calls: crate::calls::Classifiers,
 }
 
 impl NetworkPolicy {
@@ -162,6 +165,7 @@ impl NetworkPolicy {
             tcp_egress,
             udp_egress,
             llm,
+            calls,
             pins: _,       // runtime state owned by apply_network_policy
             generation: _, // ditto
         } = self;
@@ -171,6 +175,7 @@ impl NetworkPolicy {
             && *tcp_egress == other.tcp_egress
             && *udp_egress == other.udp_egress
             && *llm == other.llm
+            && *calls == other.calls
     }
 }
 
@@ -188,6 +193,7 @@ impl Default for NetworkPolicy {
             llm: Arc::new(crate::llm::LlmRouting::default()),
             pins: HashMap::new(),
             generation: 0,
+            calls: crate::calls::Classifiers::default(),
         }
     }
 }
@@ -508,32 +514,59 @@ pub(crate) fn destination_http_rules(
     }
 }
 
-/// What the policy's refused calls decide for the request whose head is
-/// `head`, sent to `target_host` (`host:port`) over `scheme`, with `body`.
+/// What the policy's classifiers name the request whose head is `head`, sent
+/// to `target_host` (`host:port`) over `scheme`, with `body`, and what its
+/// refused calls decide for it.
 pub(crate) fn refused_call(
     state: &ProxyState,
     target_host: &str,
     scheme: Scheme,
     head: &str,
     body: crate::refused_call::Body<'_>,
-) -> RefusedCall {
+) -> (crate::calls::Call, RefusedCall) {
     let policy = state.policy.read().unwrap();
     let request = crate::refused_call::ReadRequest::from_head(head);
-    match crate::refused_call::check(&policy.routes, target_host, scheme, &request, body) {
+    let call = policy.calls.name(target_host, &request, body);
+    let decided = match crate::refused_call::check(
+        &policy.routes,
+        target_host,
+        scheme,
+        &request,
+        body,
+        &call,
+    ) {
         crate::refused_call::Decision::Pass => RefusedCall::Pass,
         crate::refused_call::Decision::NeedsBody => RefusedCall::NeedsBody,
         crate::refused_call::Decision::Refuse {
             rule,
             line,
             unchecked,
-        } => RefusedCall::Refuse(crate::blocked::BlockReason::refused_call(
-            rule.refusal.as_ref(),
-            Some(crate::blocked::RefusingLine {
-                rule: rule.id.clone(),
-                line,
-            }),
-            unchecked,
-        )),
+            name,
+        } => {
+            // A line that could not check the request did not refuse a name.
+            let shown = match unchecked {
+                Some(_) => None,
+                None => name.or_else(|| call.first().map(str::to_string)),
+            };
+            RefusedCall::Refuse(crate::blocked::BlockReason::refused_call(
+                rule.refusal.as_ref(),
+                Some(crate::blocked::RefusingLine {
+                    rule: rule.id.clone(),
+                    line,
+                }),
+                unchecked,
+                crate::blocked::CallNames {
+                    shown,
+                    all: call.names().to_vec(),
+                },
+            ))
+        }
+    };
+    let names_need_body = call.needs_body()
+        && crate::refused_call::call_lines_cover(&policy.routes, target_host, scheme);
+    match decided {
+        RefusedCall::Pass if names_need_body => (call, RefusedCall::NeedsBody),
+        decided => (call, decided),
     }
 }
 
@@ -541,15 +574,27 @@ pub(crate) fn refused_call(
 #[derive(Debug)]
 pub(crate) enum RefusedCall {
     Pass,
-    /// A line whose other fields match reads the body, still on the socket.
+    /// A refused call, or the call name a line reads, needs the body, still on
+    /// the socket.
     NeedsBody,
     Refuse(crate::blocked::BlockReason),
 }
 
-/// The refusal of the request whose head is `head` when one of the policy's
-/// refused calls covers it, its body read from `client` when a line needs it.
-/// A body read is kept in `held`, `Transfer-Encoding` undone, for the rest of
-/// the request to replay; `Err` when it ends early or its framing is broken.
+/// A request's call, and its refusal when one of the policy's refused calls
+/// covers it.
+#[derive(Debug)]
+pub(crate) struct CheckedCall {
+    pub(crate) call: crate::calls::Call,
+    pub(crate) refusal: Option<crate::blocked::BlockReason>,
+}
+
+/// The call of the request whose head is `head`, and its refusal when one of
+/// the policy's refused calls covers it, its body read from `client` when a
+/// line needs it or a `call` line reads a name a step reads from it. A body
+/// read is kept in `held`, `Transfer-Encoding` undone, for the rest of the
+/// request to replay. `Err` when the body ends early or its framing is
+/// broken, or when it could not be read and no refused call refuses it: a
+/// body read in part cannot go on.
 pub(crate) async fn check_refused_calls<C>(
     state: &ProxyState,
     target_host: &str,
@@ -557,30 +602,57 @@ pub(crate) async fn check_refused_calls<C>(
     head: &str,
     client: &mut C,
     held: &mut Option<Vec<u8>>,
-) -> Result<Option<crate::blocked::BlockReason>, String>
+) -> Result<CheckedCall, String>
 where
     C: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     use crate::refused_call::Body;
-    let read = match refused_call(state, target_host, scheme, head, Body::NotRead) {
-        RefusedCall::Pass => return Ok(None),
-        RefusedCall::Refuse(block) => return Ok(Some(block)),
-        RefusedCall::NeedsBody => crate::refused_call::read_body(client, head).await?,
-    };
+    let (call, decided) = refused_call(state, target_host, scheme, head, Body::NotRead);
+    match decided {
+        RefusedCall::Pass => {
+            return Ok(CheckedCall {
+                call,
+                refusal: None,
+            });
+        }
+        RefusedCall::Refuse(block) => {
+            return Ok(CheckedCall {
+                call,
+                refusal: Some(block),
+            });
+        }
+        RefusedCall::NeedsBody => {}
+    }
+    let read = crate::refused_call::read_body(client, head).await?;
     let body = match &read {
         Ok(bytes) => Body::Read(bytes),
         Err(reason) => Body::Unreadable(*reason),
     };
-    let decided = refused_call(state, target_host, scheme, head, body);
-    if let Ok(bytes) = read
-        && crate::http_body::determine_body_framing(head) != crate::http_body::BodyFraming::None
-    {
-        *held = Some(bytes);
+    let (call, decided) = refused_call(state, target_host, scheme, head, body);
+    let read = match read {
+        Ok(bytes) => {
+            if crate::http_body::determine_body_framing(head) != crate::http_body::BodyFraming::None
+            {
+                *held = Some(bytes);
+            }
+            Ok(())
+        }
+        Err(reason) => Err(reason),
+    };
+    match (decided, read) {
+        (RefusedCall::Refuse(block), _) => Ok(CheckedCall {
+            call,
+            refusal: Some(block),
+        }),
+        (_, Err(reason)) => Err(format!(
+            "the body was not read whole to name its call: {}",
+            crate::refused_call::CouldNotCheck::Body(reason).words()
+        )),
+        (RefusedCall::Pass | RefusedCall::NeedsBody, Ok(())) => Ok(CheckedCall {
+            call,
+            refusal: None,
+        }),
     }
-    Ok(match decided {
-        RefusedCall::Refuse(block) => Some(block),
-        RefusedCall::Pass | RefusedCall::NeedsBody => None,
-    })
 }
 
 /// Get or initialize the ephemeral CA for MITM TLS interception.
@@ -1360,9 +1432,15 @@ async fn handle_http_forward(
         &mut buffered_body,
     )
     .await;
-    match refused {
-        Ok(None) => {}
-        Ok(Some(block)) => {
+    let call = match refused {
+        Ok(CheckedCall {
+            call,
+            refusal: None,
+        }) => call,
+        Ok(CheckedCall {
+            refusal: Some(block),
+            ..
+        }) => {
             tracing::info!(target = %target_host, method = %method, path = %raw_no_query, "HTTP forward proxy request is a refused call");
             emit_http_refusal(
                 state,
@@ -1375,7 +1453,7 @@ async fn handle_http_forward(
             return refusal.refuse(&mut client, block).await;
         }
         Err(detail) => return refusal.deny(&mut client, &detail).await,
-    }
+    };
 
     // An `llm` route claims this request and this door cannot honour it: there is
     // no TLS session to redirect, and cleartext is no place to put a backend
@@ -1481,6 +1559,7 @@ async fn handle_http_forward(
     let mut mcp_request = match crate::decision::judge_rules_reading(
         &domain_http_rules,
         &crate::decision::RequestHead::parse(&header_str, Scheme::Http),
+        &call,
         &mut client,
         &mut buffered_body,
     )
@@ -1515,43 +1594,45 @@ async fn handle_http_forward(
         let rw_raw_path = rw_parts.get(1).unwrap_or(&"/");
         let rw_no_query = rw_raw_path.split('?').next().unwrap_or(rw_raw_path);
         let rw_normalized = crate::routing::normalize_path(rw_no_query);
-        let denial =
-            match crate::routing::classify_http_request(&domain_http_rules, method, &rw_normalized)
-            {
-                crate::routing::HttpRuleOutcome::Allow => None,
-                crate::routing::HttpRuleOutcome::NoMatch => {
-                    Some("rewritten URI does not match policy rules".to_string())
+        let denial = match crate::routing::classify_http_request_for_call(
+            &domain_http_rules,
+            method,
+            &rw_normalized,
+            &call,
+        ) {
+            crate::routing::HttpRuleOutcome::Allow => None,
+            crate::routing::HttpRuleOutcome::NoMatch => {
+                Some("rewritten URI does not match policy rules".to_string())
+            }
+            crate::routing::HttpRuleOutcome::Conflict => {
+                Some(crate::routing::CONFLICT_REASON.to_string())
+            }
+            // The credential value moved the request onto a GraphQL rule. The
+            // rewrite does not touch the body, so the one already read answers
+            // for it; without one there is nothing to judge the new path with.
+            crate::routing::HttpRuleOutcome::Graphql(matchers) => match &buffered_body {
+                Some(body) => {
+                    crate::graphql::check_request(method, rw_raw_path, body, &matchers).err()
                 }
-                crate::routing::HttpRuleOutcome::Conflict => {
-                    Some(crate::routing::CONFLICT_REASON.to_string())
-                }
-                // The credential value moved the request onto a GraphQL rule. The
-                // rewrite does not touch the body, so the one already read answers
-                // for it; without one there is nothing to judge the new path with.
-                crate::routing::HttpRuleOutcome::Graphql(matchers) => match &buffered_body {
-                    Some(body) => {
-                        crate::graphql::check_request(method, rw_raw_path, body, &matchers).err()
+                None => Some(
+                    "rewritten URI reaches a GraphQL rule, but the body was not read".to_string(),
+                ),
+            },
+            // The same for an MCP rule, but the mirrored headers are re-read
+            // from the head that will be sent, not the one that arrived.
+            crate::routing::HttpRuleOutcome::Mcp(matchers) => match &buffered_body {
+                Some(body) => match crate::mcp::judge(&modified, body, &matchers) {
+                    Ok(info) => {
+                        mcp_request = Some(info);
+                        None
                     }
-                    None => Some(
-                        "rewritten URI reaches a GraphQL rule, but the body was not read"
-                            .to_string(),
-                    ),
+                    Err(detail) => Some(detail),
                 },
-                // The same for an MCP rule, but the mirrored headers are re-read
-                // from the head that will be sent, not the one that arrived.
-                crate::routing::HttpRuleOutcome::Mcp(matchers) => match &buffered_body {
-                    Some(body) => match crate::mcp::judge(&modified, body, &matchers) {
-                        Ok(info) => {
-                            mcp_request = Some(info);
-                            None
-                        }
-                        Err(detail) => Some(detail),
-                    },
-                    None => Some(
-                        "rewritten URI reaches an MCP rule, but the body was not read".to_string(),
-                    ),
-                },
-            };
+                None => {
+                    Some("rewritten URI reaches an MCP rule, but the body was not read".to_string())
+                }
+            },
+        };
         if let Some(detail) = denial {
             return refusal.deny(&mut client, &detail).await;
         }
@@ -1678,7 +1759,7 @@ async fn handle_http_forward(
             upstream.write_all(&modified_bytes).await?;
 
             // Relay the rest bidirectionally (request body + response)
-            emit_http_audit(state, target_host, method, &path, "success", 200, actor);
+            emit_http_success(state, target_host, method, &path, &call, actor);
             tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
         }
         Transport::Upstream => {
@@ -1781,7 +1862,7 @@ async fn handle_http_forward(
             upstream_stream.write_all(&request).await?;
 
             // Relay the rest bidirectionally (request body + response)
-            emit_http_audit(state, target_host, method, &path, "success", 200, actor);
+            emit_http_success(state, target_host, method, &path, &call, actor);
             tokio::io::copy_bidirectional(&mut client, &mut upstream_stream).await?;
         }
     }
@@ -2463,7 +2544,7 @@ async fn handle_https_forward(
     // A refused call is checked before every other rule, as on the plain
     // `http://` door; the MITM checks a request this door hands it again, and
     // reads its body there when a line needs it.
-    if let RefusedCall::Refuse(block) = refused_call(
+    if let (_, RefusedCall::Refuse(block)) = refused_call(
         state,
         target_host,
         Scheme::Https,
@@ -3423,6 +3504,7 @@ async fn raw_verdict_admits(
                 note: Some(TCP_LIFTS_NOTE.to_string()),
                 unchecked: None,
                 by: None,
+                call: crate::blocked::CallNames::default(),
             })
         }
         Verdict::Deny => {
@@ -4307,6 +4389,33 @@ fn emit_http_audit(
         state,
         result,
         status_code,
+        RequestFacts {
+            action: &format!("{method} http://{target_host}{path}"),
+            method,
+            host: &host,
+            path: Some(path),
+        },
+        actor,
+    );
+}
+
+/// Record a plain `http://` request sent on, with the names of its call.
+fn emit_http_success(
+    state: &Arc<ProxyState>,
+    target_host: &str,
+    method: &str,
+    path: &str,
+    call: &crate::calls::Call,
+    actor: &crate::peer_process::ActorContext,
+) {
+    let host = extract_hostname(target_host);
+    let mut metadata = serde_json::Map::new();
+    call.record(&mut metadata);
+    emit_audit_action_with_metadata(
+        state,
+        "success",
+        200,
+        (!metadata.is_empty()).then(|| metadata.into()),
         RequestFacts {
             action: &format!("{method} http://{target_host}{path}"),
             method,

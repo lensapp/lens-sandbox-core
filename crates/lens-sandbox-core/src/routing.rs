@@ -96,7 +96,11 @@ impl TryFrom<crate::policy_schema::RouteRule> for RouteRule {
                 // operation on every method and path. `body_matcher` is asked
                 // rather than each key in turn, so a grammar added there cannot
                 // be forgotten here and have its rules dropped as empty.
-                if r.method.is_none() && r.path.is_none() && body_matcher(&r).is_none() {
+                if r.method.is_none()
+                    && r.path.is_none()
+                    && r.call.is_none()
+                    && body_matcher(&r).is_none()
+                {
                     return None;
                 }
                 Some(r)
@@ -755,6 +759,11 @@ pub(crate) fn rule_covers_target(rule: &RouteRule, host: &str, scheme: Option<Sc
     {
         return false;
     }
+    matcher_covers_target(&rule.matcher, host)
+}
+
+/// Whether `matcher` covers `host` (`host:port`).
+pub(crate) fn matcher_covers_target(matcher: &RouteMatcher, host: &str) -> bool {
     let hostname = if host.starts_with('[') {
         host.split(']')
             .next()
@@ -763,7 +772,7 @@ pub(crate) fn rule_covers_target(rule: &RouteRule, host: &str, scheme: Option<Sc
     } else {
         host.split(':').next().unwrap_or(host)
     };
-    match &rule.matcher {
+    match matcher {
         RouteMatcher::Domain(pattern) => domain_matches(pattern, hostname),
         RouteMatcher::Cidr(cidr) => hostname
             .parse::<std::net::IpAddr>()
@@ -1384,6 +1393,17 @@ pub fn classify_http_request<'a>(
     method: &str,
     path: &str,
 ) -> HttpRuleOutcome<'a> {
+    classify_http_request_for_call(rules, method, path, &crate::calls::Call::Unnamed)
+}
+
+/// [`classify_http_request`] for a request whose call is `call`: a line that
+/// sets `call` covers it only when it is named and every name matches.
+pub(crate) fn classify_http_request_for_call<'a>(
+    rules: &'a [HttpRule],
+    method: &str,
+    path: &str,
+    call: &crate::calls::Call,
+) -> HttpRuleOutcome<'a> {
     if rules.is_empty() {
         return HttpRuleOutcome::Allow;
     }
@@ -1391,10 +1411,13 @@ pub fn classify_http_request<'a>(
     let mut graphql = Vec::new();
     let mut mcp = Vec::new();
     let mut covered_by_head_alone = false;
-    for rule in rules
-        .iter()
-        .filter(|rule| head_matches(rule.method.as_deref(), rule.path.as_deref(), method, path))
-    {
+    for rule in rules.iter().filter(|rule| {
+        head_matches(rule.method.as_deref(), rule.path.as_deref(), method, path)
+            && rule
+                .call
+                .as_deref()
+                .is_none_or(|pattern| call.all_match(pattern))
+    }) {
         match body_matcher(rule) {
             Some(BodyMatcher::Graphql(matcher)) => graphql.push(matcher),
             Some(BodyMatcher::Mcp(matcher)) => mcp.push(matcher),
@@ -1453,6 +1476,40 @@ fn head_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_allow_line_that_names_a_call_covers_a_request_only_when_every_name_matches() {
+        use crate::calls::Call;
+        let routes = parse_proxy_routes(&serde_json::json!([{
+            "match": "sts.amazonaws.com",
+            "verdict": "allow",
+            "transport": "direct",
+            "rules": [{ "call": "sts:Get*" }],
+        }]))
+        .unwrap();
+        let rules = &routes[0].http_rules;
+        let named = |names: &[&str]| Call::Named(names.iter().map(|n| n.to_string()).collect());
+        let outcome = |call: &Call| classify_http_request_for_call(rules, "POST", "/", call);
+        assert!(matches!(
+            outcome(&named(&["sts:GetCallerIdentity"])),
+            HttpRuleOutcome::Allow
+        ));
+        for call in [
+            named(&["sts:GetCallerIdentity", "sts:AssumeRole"]),
+            Call::Unnamed,
+            Call::Unknown(crate::refused_call::CouldNotCheck::NotCallName),
+            Call::NeedsBody,
+        ] {
+            assert!(
+                matches!(outcome(&call), HttpRuleOutcome::NoMatch),
+                "{call:?}"
+            );
+        }
+        assert!(matches!(
+            classify_http_request(rules, "POST", "/"),
+            HttpRuleOutcome::NoMatch
+        ));
+    }
 
     /// Whether the rules permit a request on its head alone.
     fn allows(rules: &[HttpRule], method: &str, path: &str) -> bool {

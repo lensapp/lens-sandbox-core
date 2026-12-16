@@ -1588,15 +1588,21 @@ where
         &mut buffered_body,
     )
     .await;
-    match refused {
-        Ok(None) => {}
-        Ok(Some(block)) => return Err(facts.refuse_call(&mut tls_client, block).await),
+    let call = match refused {
+        Ok(crate::proxy::CheckedCall {
+            refusal: Some(block),
+            ..
+        }) => return Err(facts.refuse_call(&mut tls_client, block).await),
+        Ok(crate::proxy::CheckedCall {
+            call,
+            refusal: None,
+        }) => call,
         Err(reason) => {
             return Err(facts
                 .deny(&mut tls_client, "refused_call_unread", &reason)
                 .await);
         }
-    }
+    };
 
     // Enforce HTTP rules. A body-reading rule needs the body, which is still on
     // the socket unless a refused call read it: both doors read the head one
@@ -1605,6 +1611,7 @@ where
         match crate::decision::judge_rules_reading(
             ctx.http_rules,
             &crate::decision::RequestHead::as_sent(&header_str),
+            &call,
             &mut tls_client,
             &mut buffered_body,
         )
@@ -1877,10 +1884,11 @@ where
             let rw_raw_path = rw_parts.get(1).unwrap_or(&"/");
             let rw_no_query = rw_raw_path.split('?').next().unwrap_or(rw_raw_path);
             let rw_normalized = crate::routing::normalize_path(rw_no_query);
-            match crate::routing::classify_http_request(
+            match crate::routing::classify_http_request_for_call(
                 target.http_rules,
                 rw_method,
                 &rw_normalized,
+                &call,
             ) {
                 crate::routing::HttpRuleOutcome::Allow => {
                     if is_upgrade {
@@ -2065,6 +2073,9 @@ where
         if let (Some(service), Some(object)) = (&signed_service, metadata.as_object_mut()) {
             object.insert("aws_resign".into(), true.into());
             object.insert("service".into(), service.clone().into());
+        }
+        if let Some(object) = metadata.as_object_mut() {
+            call.record(object);
         }
         // A redirected request never reaches the host the action names, so the
         // record has to say where it went instead.
