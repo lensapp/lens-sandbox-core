@@ -914,6 +914,11 @@ async fn a_body_read_for_a_name_that_could_not_be_read_whole_is_refused_whatever
         ),
     )
     .await;
-    assert!(answer.starts_with("HTTP/1.1 403"), "{answer}");
+    assert_eq!(
+        crate::blocked::tests::parse(&answer).2,
+        "Blocked by sandbox egress policy: POST api.example.test/ (reason: refused-call). \
+         Could not check it: the body is compressed. \
+         This is not a response from api.example.test."
+    );
     assert_not_served(served).await;
 }
