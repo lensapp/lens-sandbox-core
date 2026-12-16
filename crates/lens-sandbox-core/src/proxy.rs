@@ -592,9 +592,9 @@ pub(crate) struct CheckedCall {
 /// the policy's refused calls covers it, its body read from `client` when a
 /// line needs it or a `call` line reads a name a step reads from it. A body
 /// read is kept in `held`, `Transfer-Encoding` undone, for the rest of the
-/// request to replay. `Err` when the body ends early or its framing is
-/// broken, or when it could not be read and no refused call refuses it: a
-/// body read in part cannot go on.
+/// request to replay. A body that could not be read whole is refused as one
+/// a refused call could not check, whatever else allows it: a body read in
+/// part cannot go on. `Err` when the body ends early or its framing is broken.
 pub(crate) async fn check_refused_calls<C>(
     state: &ProxyState,
     target_host: &str,
@@ -644,10 +644,15 @@ where
             call,
             refusal: Some(block),
         }),
-        (_, Err(reason)) => Err(format!(
-            "the body was not read whole to name its call: {}",
-            crate::refused_call::CouldNotCheck::Body(reason).words()
-        )),
+        (_, Err(reason)) => Ok(CheckedCall {
+            call,
+            refusal: Some(crate::blocked::BlockReason::refused_call(
+                None,
+                None,
+                Some(crate::refused_call::CouldNotCheck::Body(reason)),
+                crate::blocked::CallNames::default(),
+            )),
+        }),
         (RefusedCall::Pass | RefusedCall::NeedsBody, Ok(())) => Ok(CheckedCall {
             call,
             refusal: None,

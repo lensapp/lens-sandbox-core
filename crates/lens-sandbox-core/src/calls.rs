@@ -273,6 +273,10 @@ struct TooMany;
 /// Most steps the matcher takes on one value of one field.
 const MAX_MATCH_STEPS: usize = 4096;
 
+/// Most cells of the table that matches a capturing pattern against one value:
+/// its length times its tokens. A longer value is unknown rather than held.
+const MAX_MATCH_CELLS: usize = 1 << 20;
+
 /// The captures one reading of a field makes that a step's name uses.
 type Reading = BTreeMap<String, String>;
 
@@ -583,6 +587,19 @@ fn match_tokens(
 ) -> Result<(), TooMany> {
     let bytes = text.as_bytes();
     let n = bytes.len();
+    if !tokens
+        .iter()
+        .any(|token| matches!(token, Token::Capture(_)))
+    {
+        return if matches_without_captures(tokens, text, fold) {
+            sink(&Vec::new())
+        } else {
+            Ok(())
+        };
+    }
+    if (n + 1).saturating_mul(tokens.len() + 1) > MAX_MATCH_CELLS {
+        return Err(TooMany);
+    }
     // `run_end[p]`: the end of the run of bytes a capture takes from `p`.
     let mut run_end = vec![n; n + 1];
     for p in (0..n).rev() {
@@ -645,6 +662,22 @@ fn match_tokens(
     walk.from(0, 0, &mut Vec::new(), &mut 0, sink)
 }
 
+/// Whether a pattern with no capture matches `text`, without a table.
+fn matches_without_captures(tokens: &[Token], text: &str, fold: bool) -> bool {
+    let pattern: String = tokens
+        .iter()
+        .map(|token| match token {
+            Token::Literal(literal) => literal.as_str(),
+            Token::Star | Token::Capture(_) => "*",
+        })
+        .collect();
+    if fold {
+        crate::routing::glob_matches(&pattern.to_ascii_lowercase(), &text.to_ascii_lowercase())
+    } else {
+        crate::routing::glob_matches(&pattern, text)
+    }
+}
+
 struct Walk<'w> {
     tokens: &'w [Token],
     bytes: &'w [u8],
@@ -692,6 +725,10 @@ impl Walk<'_> {
             }
             Some(Token::Capture(name)) => {
                 for q in self.ends_within(t + 1, p + 1, self.run_end[p]) {
+                    // A capture longer than a call name makes no call name.
+                    if q - p > MAX_CALL_NAME_BYTES {
+                        return Err(TooMany);
+                    }
                     captures.push((
                         name.clone(),
                         String::from_utf8_lossy(&self.bytes[p..q]).into_owned(),
@@ -1266,6 +1303,29 @@ mod tests {
         assert_eq!(
             name(&twice, "GET / HTTP/1.1", Body::NotRead),
             named(&["sts:Any"])
+        );
+    }
+
+    #[test]
+    fn a_value_as_long_as_the_body_is_unknown_without_copying_it() {
+        let head = format!("POST / HTTP/1.1\r\n{AUTH}\r\n{FORM}");
+        let body = format!(
+            "Action={}",
+            "a".repeat(crate::http_body::MAX_REFUSED_CALL_BODY_BYTES - 8)
+        );
+        assert_eq!(
+            name(&aws(), &head, Body::Read(body.as_bytes())),
+            Call::Unknown(CouldNotCheck::NotCallName)
+        );
+        let trailing = classifiers(json!([{ "source": "mixin x", "steps": [{
+            "match": "sts.amazonaws.com",
+            "when": { "form": { "Action": "{x}*" } },
+            "name": "x:{x}",
+        }] }]))
+        .unwrap();
+        assert_eq!(
+            name(&trailing, &head, Body::Read(body.as_bytes())),
+            Call::Unknown(CouldNotCheck::NotCallName)
         );
     }
 

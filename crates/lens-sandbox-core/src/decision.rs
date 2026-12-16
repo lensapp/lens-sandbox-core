@@ -96,6 +96,28 @@ pub fn decide(policy: &NetworkPolicy, request: &Request<'_>) -> Decision {
     ) {
         return deny("a refused call covers this request");
     }
+    // The proxy reads the body for a name a `call` line reads, and refuses a
+    // request whose body it could not read whole, whatever else allows it.
+    if let crate::refused_call::Body::Unreadable(reason) = body
+        && policy
+            .calls
+            .name(
+                request.destination,
+                &read,
+                crate::refused_call::Body::NotRead,
+            )
+            .needs_body()
+        && crate::refused_call::call_lines_cover(
+            &policy.routes,
+            request.destination,
+            request.scheme,
+        )
+    {
+        return deny(&format!(
+            "the body was not read whole to name its call: {}",
+            crate::refused_call::CouldNotCheck::Body(reason).words()
+        ));
+    }
 
     if request.scheme == Scheme::Http
         && crate::mitm::is_upgrade_request(request.head)
@@ -868,5 +890,20 @@ mod tests {
         policy.calls = crate::calls::Classifiers::parse(&classifiers).unwrap();
         let head = format!("GET /?Action=GetCallerIdentity HTTP/1.1\r\n{AUTH}");
         assert!(is_denied(&decide(&policy, &to_sts(&head, b""))));
+    }
+
+    #[test]
+    fn a_body_a_name_needs_that_cannot_be_read_is_denied_whatever_else_allows_it() {
+        let policy = aws_policy(
+            json!([{ "call": "sts:Get*" }, { "method": "POST" }]),
+            json!([]),
+        );
+        let gzip = format!("POST / HTTP/1.1\r\n{AUTH}\r\n{FORM}\r\nContent-Encoding: gzip");
+        assert!(is_denied(&decide(&policy, &to_sts(&gzip, b"\x1f\x8b"))));
+        let not_a_form = format!("POST / HTTP/1.1\r\n{AUTH}\r\n{FORM}");
+        assert_eq!(
+            decide(&policy, &to_sts(&not_a_form, &[0xff, 0xfe])),
+            allowed(false)
+        );
     }
 }
