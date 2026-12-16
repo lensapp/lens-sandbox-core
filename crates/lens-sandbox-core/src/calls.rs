@@ -280,11 +280,28 @@ const MAX_MATCH_CELLS: usize = 1 << 20;
 /// The captures one reading of a field makes that a step's name uses.
 type Reading = BTreeMap<String, String>;
 
-/// The distinct readings of one field.
+/// The distinct readings of one field, and whether it may match in a way it
+/// could not read: a capture longer than a call name, a value too long for
+/// the match table, or more readings than a call may have names. Such a field
+/// makes the call unknown, but only once every other field of the step
+/// matches.
 struct Readings<'u> {
     used: &'u HashSet<String>,
     seen: HashSet<Reading>,
     list: Vec<Reading>,
+    unknown: bool,
+}
+
+/// What one field of a step makes of a request.
+struct Field {
+    readings: Vec<Reading>,
+    unknown: bool,
+}
+
+impl Field {
+    fn matches(&self) -> bool {
+        self.unknown || !self.readings.is_empty()
+    }
 }
 
 impl<'u> Readings<'u> {
@@ -293,6 +310,7 @@ impl<'u> Readings<'u> {
             used,
             seen: HashSet::new(),
             list: Vec::new(),
+            unknown: false,
         }
     }
 
@@ -303,10 +321,11 @@ impl<'u> Readings<'u> {
             .cloned()
             .collect();
         if self.seen.insert(reading.clone()) {
-            self.list.push(reading);
-            if self.list.len() > MAX_CALL_NAMES {
+            if self.list.len() >= MAX_CALL_NAMES {
+                self.unknown = true;
                 return Err(TooMany);
             }
+            self.list.push(reading);
         }
         Ok(())
     }
@@ -317,61 +336,60 @@ impl<'u> Readings<'u> {
         pattern: &Pattern,
         values: impl Iterator<Item = &'v str>,
         fold: bool,
-    ) -> Result<(), TooMany> {
+    ) {
         for value in values {
-            match_tokens(
+            let matched = match_tokens(
                 pattern,
                 value,
                 fold,
                 is_value_capture_byte,
                 &mut |captures| self.add(captures),
-            )?;
+            );
+            if matched.is_err() {
+                self.unknown = true;
+                return;
+            }
         }
-        Ok(())
     }
 
-    /// The readings, or `None` when the field matched no value.
-    fn found(self) -> Option<Vec<Reading>> {
-        (!self.list.is_empty()).then_some(self.list)
+    fn field(self) -> Field {
+        Field {
+            readings: self.list,
+            unknown: self.unknown,
+        }
     }
 }
 
 impl Step {
     fn name(&self, request: &ReadRequest<'_>, body: Body<'_>) -> Named {
-        match self.try_name(request, body) {
-            Ok(named) => named,
-            Err(TooMany) => Named::Unknown(CouldNotCheck::NotCallName),
-        }
-    }
-
-    fn try_name(&self, request: &ReadRequest<'_>, body: Body<'_>) -> Result<Named, TooMany> {
         let when = &self.when;
-        let Some(mut fields) = when.head_fields(request, &self.used)? else {
-            return Ok(Named::None);
+        let Some(mut fields) = when.head_fields(request, &self.used) else {
+            return Named::None;
         };
         if when.reads_body() {
             let bytes = match body {
-                Body::NotRead => return Ok(Named::NeedsBody),
-                Body::Unreadable(reason) => {
-                    return Ok(Named::Unknown(CouldNotCheck::Body(reason)));
-                }
+                Body::NotRead => return Named::NeedsBody,
+                Body::Unreadable(reason) => return Named::Unknown(CouldNotCheck::Body(reason)),
                 Body::Read(bytes) => bytes,
             };
-            match when.body_fields(request, bytes, &self.used)? {
-                BodyFields::NoMatch => return Ok(Named::None),
-                BodyFields::Unreadable(reason) => return Ok(Named::Unknown(reason)),
+            match when.body_fields(request, bytes, &self.used) {
+                BodyFields::NoMatch => return Named::None,
+                BodyFields::Unreadable(reason) => return Named::Unknown(reason),
                 BodyFields::Matched(more) => fields.extend(more),
             }
         }
+        if fields.iter().any(|field| field.unknown) {
+            return Named::Unknown(CouldNotCheck::NotCallName);
+        }
         let mut combinations: Vec<Reading> = vec![Reading::new()];
-        for alternatives in fields {
-            if combinations.len() * alternatives.len() > MAX_CALL_NAMES {
-                return Err(TooMany);
+        for field in fields {
+            if combinations.len() * field.readings.len() > MAX_CALL_NAMES {
+                return Named::Unknown(CouldNotCheck::NotCallName);
             }
             combinations = combinations
                 .iter()
                 .flat_map(|done| {
-                    alternatives.iter().map(move |more| {
+                    field.readings.iter().map(move |more| {
                         let mut merged = done.clone();
                         merged.extend(more.clone());
                         merged
@@ -390,13 +408,13 @@ impl Step {
                 })
                 .collect();
             if !is_call_name(&name) {
-                return Ok(Named::Unknown(CouldNotCheck::NotCallName));
+                return Named::Unknown(CouldNotCheck::NotCallName);
             }
             if !names.contains(&name) {
                 names.push(name);
             }
         }
-        Ok(Named::Names(names))
+        Named::Names(names)
     }
 }
 
@@ -404,7 +422,7 @@ impl Step {
 enum BodyFields {
     NoMatch,
     Unreadable(CouldNotCheck),
-    Matched(Vec<Vec<Reading>>),
+    Matched(Vec<Field>),
 }
 
 /// A header's value, and each element of it when it is a comma-separated
@@ -423,18 +441,14 @@ impl When {
         !self.form.is_empty() || !self.json.is_empty() || self.graphql.is_some()
     }
 
-    /// For each field of the head the step sets, every reading of every value
-    /// it matches; `None` when a field matches no value.
-    fn head_fields(
-        &self,
-        request: &ReadRequest<'_>,
-        used: &HashSet<String>,
-    ) -> Result<Option<Vec<Vec<Reading>>>, TooMany> {
+    /// For each field of the head the step sets, what it makes of the request;
+    /// `None` when a field matches no value.
+    fn head_fields(&self, request: &ReadRequest<'_>, used: &HashSet<String>) -> Option<Vec<Field>> {
         let fold = self.ignore_case;
         if let Some(method) = &self.method
             && !method.eq_ignore_ascii_case(request.method)
         {
-            return Ok(None);
+            return None;
         }
         let mut fields = Vec::new();
         if let Some(pattern) = &self.path {
@@ -446,12 +460,19 @@ impl When {
             }
             let mut found = Readings::new(used);
             for segments in &readings {
-                match_path(pattern, segments, fold, &mut |captures| found.add(captures))?;
+                let walked = match_path(pattern, segments, fold, &mut |captures, unread| {
+                    if unread {
+                        found.unknown = true;
+                        Ok(())
+                    } else {
+                        found.add(captures)
+                    }
+                });
+                if walked.is_err() {
+                    found.unknown = true;
+                }
             }
-            let Some(found) = found.found() else {
-                return Ok(None);
-            };
-            fields.push(found);
+            fields.push(found.field());
         }
         for (name, pattern) in &self.headers {
             let values = request
@@ -460,24 +481,18 @@ impl When {
                 .filter(|(carried, _)| carried.eq_ignore_ascii_case(name))
                 .flat_map(|(_, value)| header_readings(value));
             let mut found = Readings::new(used);
-            found.add_values(pattern, values, fold)?;
-            let Some(found) = found.found() else {
-                return Ok(None);
-            };
-            fields.push(found);
+            found.add_values(pattern, values, fold);
+            fields.push(found.field());
         }
         if !self.query.is_empty() {
             let params = crate::refused_call::query_params(request.query());
             for (name, pattern) in &self.query {
                 let mut found = Readings::new(used);
-                found.add_values(pattern, named(name, &params), fold)?;
-                let Some(found) = found.found() else {
-                    return Ok(None);
-                };
-                fields.push(found);
+                found.add_values(pattern, named(name, &params), fold);
+                fields.push(found.field());
             }
         }
-        Ok(Some(fields))
+        fields.iter().all(Field::matches).then_some(fields)
     }
 
     fn body_fields(
@@ -485,17 +500,17 @@ impl When {
         request: &ReadRequest<'_>,
         body: &[u8],
         used: &HashSet<String>,
-    ) -> Result<BodyFields, TooMany> {
+    ) -> BodyFields {
         let fold = self.ignore_case;
-        let mut fields: Vec<Result<Vec<Reading>, CouldNotCheck>> = Vec::new();
+        let mut fields: Vec<Result<Field, CouldNotCheck>> = Vec::new();
         if !self.form.is_empty() {
             match crate::refused_call::form_fields(body) {
                 None => fields.push(Err(not_format(BodyFormat::Form))),
                 Some(carried) => {
                     for (name, pattern) in &self.form {
                         let mut found = Readings::new(used);
-                        found.add_values(pattern, named(name, &carried), fold)?;
-                        fields.push(Ok(found.list));
+                        found.add_values(pattern, named(name, &carried), fold);
+                        fields.push(Ok(found.field()));
                     }
                 }
             }
@@ -509,19 +524,17 @@ impl When {
                         for (_, value) in members.iter().filter(|(member, _)| member == name) {
                             match value {
                                 JsonMember::Text(text) => {
-                                    found.add_values(
-                                        pattern,
-                                        std::iter::once(text.as_str()),
-                                        fold,
-                                    )?;
+                                    found.add_values(pattern, std::iter::once(text.as_str()), fold);
                                 }
                                 JsonMember::Composite if pattern == &[Token::Star] => {
-                                    found.add(&Vec::new())?;
+                                    if found.add(&Vec::new()).is_err() {
+                                        found.unknown = true;
+                                    }
                                 }
                                 JsonMember::Composite => {}
                             }
                         }
-                        fields.push(Ok(found.list));
+                        fields.push(Ok(found.field()));
                     }
                 }
             }
@@ -535,21 +548,21 @@ impl When {
                 None => fields.push(Err(not_format(BodyFormat::Graphql))),
                 Some(names) => {
                     let mut found = Readings::new(used);
-                    found.add_values(pattern, names.iter().map(String::as_str), fold)?;
-                    fields.push(Ok(found.list));
+                    found.add_values(pattern, names.iter().map(String::as_str), fold);
+                    fields.push(Ok(found.field()));
                 }
             }
         }
         if fields
             .iter()
-            .any(|field| field.as_ref().is_ok_and(Vec::is_empty))
+            .any(|field| field.as_ref().is_ok_and(|field| !field.matches()))
         {
-            return Ok(BodyFields::NoMatch);
+            return BodyFields::NoMatch;
         }
-        Ok(match fields.into_iter().collect::<Result<Vec<_>, _>>() {
+        match fields.into_iter().collect::<Result<Vec<_>, _>>() {
             Ok(matched) => BodyFields::Matched(matched),
             Err(reason) => BodyFields::Unreadable(reason),
-        })
+        }
     }
 }
 
@@ -744,33 +757,50 @@ impl Walk<'_> {
 }
 
 /// Hand `sink` the captures of every way a path pattern matches normalized
-/// path segments, `**` taking as many segments as it can first.
+/// path segments, `**` taking as many segments as it can first. A segment the
+/// matcher could not read (a capture longer than a call name, too much work)
+/// is taken as matching, and every way the path matches through it reaches
+/// `sink` marked unread, with no captures of its own.
 fn match_path(
     pattern: &[Segment],
     path: &[String],
     fold: bool,
-    sink: &mut dyn FnMut(&Captures) -> Result<(), TooMany>,
+    sink: &mut dyn FnMut(&Captures, bool) -> Result<(), TooMany>,
 ) -> Result<(), TooMany> {
+    struct At {
+        segment: usize,
+        index: usize,
+        unread: bool,
+    }
     fn walk(
         pattern: &[Segment],
         path: &[String],
         fold: bool,
-        at: (usize, usize),
+        at: At,
         captures: &mut Captures,
         steps: &mut usize,
-        sink: &mut dyn FnMut(&Captures) -> Result<(), TooMany>,
+        sink: &mut dyn FnMut(&Captures, bool) -> Result<(), TooMany>,
     ) -> Result<(), TooMany> {
         *steps += 1;
         if *steps > MAX_MATCH_STEPS {
             return Err(TooMany);
         }
-        let (i, j) = at;
+        let At {
+            segment: i,
+            index: j,
+            unread,
+        } = at;
+        let next = |index| At {
+            segment: i + 1,
+            index,
+            unread,
+        };
         match pattern.get(i) {
-            None if j == path.len() => sink(captures),
+            None if j == path.len() => sink(captures, unread),
             None => Ok(()),
             Some(Segment::AnyDepth) => {
                 for k in (j..=path.len()).rev() {
-                    walk(pattern, path, fold, (i + 1, k), captures, steps, sink)?;
+                    walk(pattern, path, fold, next(k), captures, steps, sink)?;
                 }
                 Ok(())
             }
@@ -779,17 +809,24 @@ fn match_path(
                     return Ok(());
                 };
                 let mut readings: Vec<Captures> = Vec::new();
-                match_tokens(tokens, segment, fold, is_segment_byte, &mut |found| {
+                let read = match_tokens(tokens, segment, fold, is_segment_byte, &mut |found| {
                     if readings.len() >= MAX_CALL_NAMES {
                         return Err(TooMany);
                     }
                     readings.push(found.clone());
                     Ok(())
-                })?;
+                });
+                if read.is_err() {
+                    let at = At {
+                        unread: true,
+                        ..next(j + 1)
+                    };
+                    return walk(pattern, path, fold, at, captures, steps, sink);
+                }
                 for reading in readings {
                     let depth = captures.len();
                     captures.extend(reading);
-                    let walked = walk(pattern, path, fold, (i + 1, j + 1), captures, steps, sink);
+                    let walked = walk(pattern, path, fold, next(j + 1), captures, steps, sink);
                     captures.truncate(depth);
                     walked?;
                 }
@@ -797,7 +834,12 @@ fn match_path(
             }
         }
     }
-    walk(pattern, path, fold, (0, 0), &mut Vec::new(), &mut 0, sink)
+    let start = At {
+        segment: 0,
+        index: 0,
+        unread: false,
+    };
+    walk(pattern, path, fold, start, &mut Vec::new(), &mut 0, sink)
 }
 
 fn parse_step(step: &CallStep) -> Result<Step, String> {
@@ -1325,6 +1367,33 @@ mod tests {
         .unwrap();
         assert_eq!(
             name(&trailing, &head, Body::Read(body.as_bytes())),
+            Call::Unknown(CouldNotCheck::NotCallName)
+        );
+    }
+
+    #[test]
+    fn a_long_value_makes_the_call_unknown_only_when_the_rest_of_the_step_matches() {
+        let edit = classifiers(json!([{ "source": "mixin x", "steps": [{
+            "match": "sts.amazonaws.com",
+            "when": { "method": "GET", "path": "/{id}/edit" },
+            "name": "x:edit.{id}",
+        }] }]))
+        .unwrap();
+        let id = "a".repeat(200);
+        assert_eq!(
+            name(&edit, &format!("GET /{id}/view HTTP/1.1"), Body::NotRead),
+            Call::Unnamed
+        );
+        assert_eq!(
+            name(&edit, &format!("GET /{id}/edit HTTP/1.1"), Body::NotRead),
+            Call::Unknown(CouldNotCheck::NotCallName)
+        );
+        let long_target = format!("S.{}", "A".repeat(200));
+        let unsigned = format!("POST / HTTP/1.1\r\nX-Amz-Target: {long_target}");
+        assert_eq!(name(&aws(), &unsigned, Body::Read(b"")), Call::Unnamed);
+        let signed = format!("POST / HTTP/1.1\r\n{AUTH}\r\nX-Amz-Target: {long_target}");
+        assert_eq!(
+            name(&aws(), &signed, Body::Read(b"")),
             Call::Unknown(CouldNotCheck::NotCallName)
         );
     }
