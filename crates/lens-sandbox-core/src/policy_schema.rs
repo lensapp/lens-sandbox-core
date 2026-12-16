@@ -227,6 +227,70 @@ pub struct NetworkPolicy {
     /// Transport applied when the default verdict is `allow`. Ignored when the
     /// default verdict is `deny`.
     pub default_transport: Transport,
+
+    /// The classifiers that name the calls of the requests to their
+    /// destinations, one for each source that writes one (a mixin). The
+    /// `call` field of every line reads the names they give, and the audit
+    /// event of every request they name carries them (`metadata.call`, the
+    /// name shown, and `metadata.calls`, every name). A destination the steps
+    /// of two classifiers cover has an unknown call. A destination no
+    /// classifier covers is not intercepted for it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(extend("default" = []))]
+    pub calls: Vec<CallClassifier>,
+}
+
+/// One source's classifier: the steps that name the calls of a service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CallClassifier {
+    /// Who wrote the classifier, as the embedder names it (`mixin aws-cli`),
+    /// for the errors and logs that explain a name.
+    pub source: String,
+
+    /// The steps, in order. **Every** step whose `match` covers the
+    /// request's destination and whose `when` matches the request names a
+    /// call, so one request may carry several names. The first step that
+    /// names a request gives the name a record shows for it, unless a refused
+    /// call matched another.
+    pub steps: Vec<CallStep>,
+}
+
+/// One step of a [`CallClassifier`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CallStep {
+    /// The destinations this step names calls of, in the grammar of
+    /// [`RouteRule::match_pattern`].
+    #[serde(rename = "match")]
+    pub match_pattern: String,
+
+    /// The requests this step names: an [`HttpRule`] read as a refused call
+    /// reads it, without `call` and `mcp`, whose path and value patterns may
+    /// capture. A capture is written `{name}` (letters, digits, `_` and `-`):
+    /// in a value pattern it matches one or more letters, digits, `-`, `_` and
+    /// `.`, and in a path pattern one or more characters of one segment. A
+    /// capture name appears once in a step. **Every way** a pattern matches a
+    /// value names a call, the way in which each `*` takes as many characters
+    /// as it can first: `*.{action}` names what follows the last `.`, and also
+    /// what follows any other `.` before it. A workload that writes a value two
+    /// ways, such as an `Authorization` whose signature ends in
+    /// `/iam/aws4_request` beside a credential scope of `sts`, gets both names,
+    /// so a refused call cannot be read past. A capture that matches several
+    /// values (a header carried twice or a comma-separated element of one, a
+    /// parameter written twice, two root fields) names one call for each. More
+    /// than 64 readings of one field, or more work than one value may take,
+    /// make the call unknown (`name_not_call_name`). Absent, the step names
+    /// every request to its destinations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<HttpRule>,
+
+    /// The call's name: literal text and the `{capture}`s of `when`. A name is
+    /// letters, digits, `-`, `_`, `.`, `:` and `/`, at most 128 bytes. A step
+    /// whose `when` matches but whose name would be longer or hold another
+    /// character makes the call unknown (`name_not_call_name`), whatever any
+    /// other step names; so do more than 64 names on one request.
+    pub name: String,
 }
 
 /// Egress rules split by the protocol at which the destination is filtered.
@@ -470,7 +534,11 @@ pub struct RouteRule {
     /// `X-Sandbox-Blocked: refused-call`. A refused-calls rule may not carry
     /// `binaries`, and its `refusal`, if any, gives the reason `refused-call`.
     /// Each line sets at least one of `method`, `path`, `headers`, `query`,
-    /// `form`, `json` and `graphql` (a string); `mcp` is refused on it for now.
+    /// `form`, `json`, `graphql` (a string) and `call`; `mcp` is refused on it
+    /// for now. A line refused by its `call` shows the name that matched in
+    /// place of the method and path: `Blocked by sandbox egress policy:
+    /// sts:AssumeRole to sts.amazonaws.com (reason: refused-call).`, and its
+    /// audit carries `metadata.call` and `metadata.calls`.
     ///
     /// A line that sets `form`, `json` or `graphql` reads the body, and only
     /// once its other fields match. The body is read in the format the field
@@ -616,6 +684,21 @@ pub struct HttpRule {
     /// least one name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json: Option<BTreeMap<String, String>>,
+
+    /// The request's call names, as the classifier of [`NetworkPolicy::calls`]
+    /// that covers the destination gives them, against a value pattern
+    /// (`sts:AssumeRole*`). A request may carry several names: a refused call
+    /// matches when any of them does, and an `allow` or `ask` line only when
+    /// every one does. A request no classifier names covers no `call` line. A
+    /// request whose call is unknown (a name over 128 bytes or with another
+    /// character, a body a step needs that cannot be read, or two classifiers
+    /// covering its destination) is refused by a refused call whose other
+    /// fields match, with the reason as for a body it cannot read
+    /// (`name_not_call_name`, `two_mixins_name_calls`, or a body code), and
+    /// covered by no `allow` or `ask` line. Not allowed in a classifier
+    /// step's `when`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
 
     /// Refused calls only: match the path and every value of the line without
     /// regard to case. Default `false`.

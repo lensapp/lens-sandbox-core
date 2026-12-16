@@ -10,7 +10,7 @@ use crate::policy_schema::{Credential, LlmPolicy, NetworkPolicy};
 /// Bump to today's date in the same commit as any change to `policy_schema.rs`
 /// or the wire types in this file — an older sandbox must not accept a policy it
 /// cannot enforce.
-pub const SANDBOX_PROTOCOL_DATE: &str = "2026-12-14";
+pub const SANDBOX_PROTOCOL_DATE: &str = "2026-12-16";
 
 /// A file to write before executing a command.
 ///
@@ -568,6 +568,10 @@ pub(crate) struct NetworkPolicyRaw {
     /// would silently retain the previous policy.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub(crate) egress: serde_json::Value,
+    /// Kept loose for the same reason: a classifier that does not read fails
+    /// the policy closed.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub(crate) calls: serde_json::Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) default_verdict: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -970,6 +974,7 @@ mod tests {
                     }),
                     default_verdict: Verdict::Deny,
                     default_transport: Transport::Direct,
+                    calls: Vec::new(),
                 }
                 .into(),
             ),

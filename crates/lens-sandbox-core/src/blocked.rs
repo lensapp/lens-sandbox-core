@@ -60,7 +60,16 @@ pub(crate) enum BlockReason {
         note: Option<String>,
         unchecked: Option<crate::refused_call::CouldNotCheck>,
         by: Option<RefusingLine>,
+        call: CallNames,
     },
+}
+
+/// The call names of a refused request: the one the refusal shows, and every
+/// name the request carries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CallNames {
+    pub(crate) shown: Option<String>,
+    pub(crate) all: Vec<String>,
 }
 
 /// The line of a refused-calls rule that refused a request: the rule's id when
@@ -97,23 +106,28 @@ impl BlockReason {
                 RefusalReason::ConnectorElsewhere => Self::ConnectorElsewhere {
                     note: refusal.note.clone(),
                 },
-                RefusalReason::RefusedCall => Self::refused_call(Some(refusal), None, None),
+                RefusalReason::RefusedCall => {
+                    Self::refused_call(Some(refusal), None, None, CallNames::default())
+                }
             },
         }
     }
 
     /// The refusal of a request a refused-calls rule covers, with the note of
-    /// the rule's refusal when it gives one, the line that refused it, and why
-    /// the line could not check the request when it could not.
+    /// the rule's refusal when it gives one, the line that refused it, why
+    /// the line could not check the request when it could not, and its call
+    /// names.
     pub(crate) fn refused_call(
         refusal: Option<&crate::policy_schema::Refusal>,
         by: Option<RefusingLine>,
         unchecked: Option<crate::refused_call::CouldNotCheck>,
+        call: CallNames,
     ) -> Self {
         Self::RefusedCall {
             note: refusal.map(|refusal| refusal.note.clone()),
             unchecked,
             by,
+            call,
         }
     }
 
@@ -123,9 +137,21 @@ impl BlockReason {
     pub(crate) fn audit_metadata(&self) -> serde_json::Value {
         let mut metadata = serde_json::Map::new();
         metadata.insert("reason".to_string(), self.code().into());
-        if let Self::RefusedCall { unchecked, by, .. } = self {
+        if let Self::RefusedCall {
+            unchecked,
+            by,
+            call,
+            ..
+        } = self
+        {
             if let Some(unchecked) = unchecked {
                 metadata.insert("unchecked".to_string(), unchecked.code().into());
+            }
+            if let Some(shown) = &call.shown {
+                metadata.insert("call".to_string(), shown.as_str().into());
+            }
+            if !call.all.is_empty() {
+                metadata.insert("calls".to_string(), call.all.clone().into());
             }
             if let Some(RefusingLine { rule, line }) = by {
                 if let Some(rule) = rule {
@@ -135,6 +161,14 @@ impl BlockReason {
             }
         }
         metadata.into()
+    }
+
+    /// The call name a refused call shows in place of the method and path.
+    fn call_shown(&self) -> Option<&str> {
+        match self {
+            Self::RefusedCall { call, .. } => call.shown.as_deref(),
+            _ => None,
+        }
     }
 
     /// The sentence the body adds after the reason when a refused call could
@@ -267,8 +301,12 @@ pub(crate) fn response(
     let note = reason
         .note()
         .map_or_else(String::new, |note| format!(" {note}."));
+    let request = match reason.call_shown() {
+        Some(name) => format!("{} to {hostname}", printable(name)),
+        None => format!("{method} {shown}"),
+    };
     let body = format!(
-        "Blocked by {by}sandbox egress policy: {method} {shown} (reason: {code}).{unchecked}{note} \
+        "Blocked by {by}sandbox egress policy: {request} (reason: {code}).{unchecked}{note} \
          This is not a response from {hostname}.\n"
     );
     // The `Proxy-Status` member names the intermediary with a token, which a
@@ -556,6 +594,7 @@ pub(crate) mod tests {
                     note: None,
                     unchecked: None,
                     by: None,
+                    call: crate::blocked::CallNames::default(),
                 },
                 "refused-call",
             ),
@@ -570,7 +609,7 @@ pub(crate) mod tests {
     fn a_refused_call_names_its_request_and_says_a_note_only_when_given() {
         let bare = String::from_utf8(response(
             None,
-            BlockReason::refused_call(None, None, None),
+            BlockReason::refused_call(None, None, None, CallNames::default()),
             "POST",
             "sts.amazonaws.com:443",
             "/?Action=AssumeRole",
@@ -582,6 +621,7 @@ pub(crate) mod tests {
                 note: None,
                 unchecked: None,
                 by: None,
+                call: crate::blocked::CallNames::default(),
             },
             "Blocked by sandbox egress policy: POST sts.amazonaws.com/ (reason: refused-call). \
              This is not a response from sts.amazonaws.com.",
@@ -618,6 +658,7 @@ pub(crate) mod tests {
             Some(crate::refused_call::CouldNotCheck::Body(
                 crate::refused_call::UnreadBody::Compressed,
             )),
+            CallNames::default(),
         );
         assert_eq!(
             block.audit_metadata(),
@@ -638,7 +679,7 @@ pub(crate) mod tests {
              This is not a response from api.github.com."
         );
         assert_eq!(
-            BlockReason::refused_call(None, None, None).audit_metadata(),
+            BlockReason::refused_call(None, None, None, CallNames::default()).audit_metadata(),
             serde_json::json!({ "reason": "refused-call" })
         );
     }
@@ -651,6 +692,7 @@ pub(crate) mod tests {
                 line,
             }),
             None,
+            CallNames::default(),
         )
     }
 
@@ -681,6 +723,7 @@ pub(crate) mod tests {
             Some(crate::refused_call::CouldNotCheck::Body(
                 crate::refused_call::UnreadBody::Compressed,
             )),
+            CallNames::default(),
         );
         assert_eq!(
             block.audit_metadata(),
@@ -952,5 +995,61 @@ pub(crate) mod tests {
         let (head, body) = text.split_once("\r\n\r\n").unwrap();
         assert!(body.is_empty(), "{text}");
         assert!(!head.contains("Content-Length: 0\r\n"), "{head}");
+    }
+
+    fn refused_sts(shown: Option<&str>, all: &[&str]) -> BlockReason {
+        BlockReason::refused_call(
+            None,
+            Some(RefusingLine {
+                rule: None,
+                line: 0,
+            }),
+            None,
+            CallNames {
+                shown: shown.map(str::to_string),
+                all: all.iter().map(|name| name.to_string()).collect(),
+            },
+        )
+    }
+
+    #[test]
+    fn a_refused_call_with_a_name_shows_the_name_in_place_of_the_method_and_path() {
+        let text = String::from_utf8(response(
+            None,
+            refused_sts(
+                Some("sts:AssumeRole"),
+                &["sts:GetCallerIdentity", "sts:AssumeRole"],
+            ),
+            "POST",
+            "sts.amazonaws.com:443",
+            "/",
+        ))
+        .unwrap();
+        assert_eq!(
+            parse(&text).2,
+            "Blocked by sandbox egress policy: sts:AssumeRole to sts.amazonaws.com (reason: refused-call). \
+             This is not a response from sts.amazonaws.com."
+        );
+    }
+
+    #[test]
+    fn a_refused_call_audit_names_the_call_shown_and_every_name() {
+        assert_eq!(
+            refused_sts(
+                Some("sts:AssumeRole"),
+                &["sts:GetCallerIdentity", "sts:AssumeRole"]
+            )
+            .audit_metadata(),
+            serde_json::json!({
+                "reason": "refused-call",
+                "line": 0,
+                "call": "sts:AssumeRole",
+                "calls": ["sts:GetCallerIdentity", "sts:AssumeRole"],
+            })
+        );
+        assert_eq!(
+            refused_sts(None, &[]).audit_metadata(),
+            serde_json::json!({ "reason": "refused-call", "line": 0 })
+        );
     }
 }

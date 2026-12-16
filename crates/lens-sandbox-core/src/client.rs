@@ -1167,6 +1167,16 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
         Ok(Some(EgressTables { http, tcp, udp }))
     }
 
+    /// The classifiers of `network.calls`; none when it is absent.
+    fn parse_calls(raw: &serde_json::Value) -> Result<crate::calls::Classifiers, String> {
+        if raw.is_null() {
+            return Ok(crate::calls::Classifiers::default());
+        }
+        let classifiers: Vec<crate::policy_schema::CallClassifier> =
+            serde_json::from_value(raw.clone()).map_err(|e| format!("calls: {e}"))?;
+        crate::calls::Classifiers::parse(&classifiers).map_err(|e| format!("calls: {e}"))
+    }
+
     // Parsed first, alone — the version gate must fire before the full typed
     // parse so a future shape that serde can't decode surfaces
     // `VersionMismatch`, not a silent drop.
@@ -1299,12 +1309,17 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
     match (llm, network) {
         (None, _) => force_deny(),
         (Some(llm), Some(network)) => {
-            match parse_egress_tables(&network) {
-                Ok(Some(EgressTables {
-                    http: route_rules,
-                    tcp: tcp_egress_rules,
-                    udp: udp_egress_rules,
-                })) => {
+            match parse_calls(&network.calls).and_then(|calls| {
+                parse_egress_tables(&network).map(|tables| tables.map(|tables| (tables, calls)))
+            }) {
+                Ok(Some((
+                    EgressTables {
+                        http: route_rules,
+                        tcp: tcp_egress_rules,
+                        udp: udp_egress_rules,
+                    },
+                    calls,
+                ))) => {
                     // Resolve the default verdict/transport here so the whole
                     // policy — routes, defaults, and tcp rules — publishes in
                     // one atomic swap below.
@@ -1334,6 +1349,7 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
                             tcp_egress: tcp_egress_rules,
                             udp_egress: udp_egress_rules,
                             llm,
+                            calls,
                             ..Default::default()
                         },
                     );
@@ -1968,6 +1984,7 @@ mod tests {
                     }),
                     default_verdict: Verdict::Deny,
                     default_transport: Transport::Direct,
+                    calls: Vec::new(),
                 }
                 .into(),
             ),
@@ -4566,6 +4583,113 @@ mod tests {
         let policy = state.policy.read().unwrap();
         assert!(policy.routes.is_empty());
         assert_eq!(policy.default_verdict, crate::routing::Verdict::Deny);
+    }
+
+    fn calls_policy(calls: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "network": {
+                "egress": {
+                    "http": [{ "match": "*.amazonaws.com", "verdict": "allow", "transport": "direct" }]
+                },
+                "calls": calls,
+                "defaultVerdict": "allow",
+                "defaultTransport": "direct"
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_policy_installs_the_classifiers_of_its_calls() {
+        let (_proxy_server, state) = crate::proxy::ProxyServer::new_trusting_nowhere(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            Vec::new(),
+        );
+        let policy_json = calls_policy(serde_json::json!([{
+            "source": "mixin aws-cli",
+            "steps": [{ "match": "sts.amazonaws.com", "name": "sts:Any" }],
+        }]));
+        apply_local_policy(
+            &policy_json.to_string(),
+            &Some(state.clone()),
+            &PlacedFiles::default(),
+        )
+        .await;
+        let policy = state.policy.read().unwrap();
+        assert_eq!(policy.routes.len(), 1);
+        assert_eq!(
+            policy.calls.name(
+                "sts.amazonaws.com:443",
+                &crate::refused_call::ReadRequest::from_head("GET / HTTP/1.1"),
+                crate::refused_call::Body::NotRead,
+            ),
+            crate::calls::Call::Named(vec!["sts:Any".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_policy_that_changes_only_its_calls_takes_effect() {
+        let (_proxy_server, state) = crate::proxy::ProxyServer::new_trusting_nowhere(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            Vec::new(),
+        );
+        for name in ["sts:First", "sts:Second"] {
+            let policy_json = calls_policy(serde_json::json!([{
+                "source": "mixin aws-cli",
+                "steps": [{ "match": "sts.amazonaws.com", "name": name }],
+            }]));
+            apply_local_policy(
+                &policy_json.to_string(),
+                &Some(state.clone()),
+                &PlacedFiles::default(),
+            )
+            .await;
+            let policy = state.policy.read().unwrap();
+            assert_eq!(
+                policy.calls.name(
+                    "sts.amazonaws.com:443",
+                    &crate::refused_call::ReadRequest::from_head("GET / HTTP/1.1"),
+                    crate::refused_call::Body::NotRead,
+                ),
+                crate::calls::Call::Named(vec![name.to_string()])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_classifier_that_does_not_read_fails_the_policy_closed() {
+        let (_proxy_server, state) = crate::proxy::ProxyServer::new_trusting_nowhere(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            Vec::new(),
+        );
+        for calls in [
+            serde_json::json!([{ "source": "mixin x", "steps": [
+                { "match": "sts.amazonaws.com", "name": "x:{undeclared}" },
+            ] }]),
+            serde_json::json!([{ "source": "mixin x", "steps": [
+                { "match": "sts.amazonaws.com", "name": "x:a", "unknown": true },
+            ] }]),
+            serde_json::json!({ "source": "mixin x" }),
+        ] {
+            apply_local_policy(
+                &calls_policy(calls.clone()).to_string(),
+                &Some(state.clone()),
+                &PlacedFiles::default(),
+            )
+            .await;
+            let policy = state.policy.read().unwrap();
+            assert!(policy.routes.is_empty(), "{calls}");
+            assert_eq!(
+                policy.default_verdict,
+                crate::routing::Verdict::Deny,
+                "{calls}"
+            );
+        }
     }
 
     // Disconnect while a long-running exec is in flight must not block reconnect.

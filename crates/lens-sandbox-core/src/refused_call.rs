@@ -43,10 +43,11 @@ pub(crate) fn check_line(line: &HttpRule, pattern: &str) -> Result<(), String> {
         && line.path.is_none()
         && line.headers.is_none()
         && line.query.is_none()
+        && line.call.is_none()
         && !reads_body(line)
     {
         return Err(format!(
-            "a refused call on {pattern} sets none of method, path, headers, query, form, json and graphql, so it would refuse every request"
+            "a refused call on {pattern} sets none of method, path, headers, query, form, json, graphql and call, so it would refuse every request"
         ));
     }
     for (field, map) in [
@@ -95,10 +96,10 @@ pub(crate) fn check_not_refused_call_line(line: &HttpRule, pattern: &str) -> Res
 /// A request head as a refused call reads it.
 #[derive(Debug)]
 pub(crate) struct ReadRequest<'a> {
-    method: &'a str,
+    pub(crate) method: &'a str,
     /// The request target in origin form, query included.
-    target: &'a str,
-    headers: Vec<(&'a str, &'a str)>,
+    pub(crate) target: &'a str,
+    pub(crate) headers: Vec<(&'a str, &'a str)>,
 }
 
 impl<'a> ReadRequest<'a> {
@@ -122,7 +123,7 @@ impl<'a> ReadRequest<'a> {
 
     /// Whether the request labels its body a GraphQL document
     /// (`application/graphql`).
-    fn is_graphql_document(&self) -> bool {
+    pub(crate) fn is_graphql_document(&self) -> bool {
         self.headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("content-type")
                 && value
@@ -132,11 +133,11 @@ impl<'a> ReadRequest<'a> {
         })
     }
 
-    fn path(&self) -> &'a str {
+    pub(crate) fn path(&self) -> &'a str {
         self.target.split(['?', '#']).next().unwrap_or_default()
     }
 
-    fn query(&self) -> &'a str {
+    pub(crate) fn query(&self) -> &'a str {
         self.target
             .split('#')
             .next()
@@ -173,6 +174,10 @@ fn reads_body(line: &HttpRule) -> bool {
 pub(crate) enum CouldNotCheck {
     /// A field of the line reads the body, and the body cannot be read.
     Body(UnreadBody),
+    /// A step of the classifier made a name that is not a call name.
+    NotCallName,
+    /// The classifiers of two sources cover the destination.
+    TwoSources,
 }
 
 /// Why a body cannot be read for a refused call.
@@ -207,6 +212,8 @@ impl CouldNotCheck {
             Self::Body(UnreadBody::NotFormat(BodyFormat::Graphql)) => "the body is not GraphQL",
             Self::Body(UnreadBody::NotFormat(BodyFormat::Form)) => "the body is not a form",
             Self::Body(UnreadBody::Stream) => "the body is a stream",
+            Self::NotCallName => "the name is not a call name",
+            Self::TwoSources => "two mixins name calls here",
         }
     }
 
@@ -217,6 +224,8 @@ impl CouldNotCheck {
             Self::Body(UnreadBody::Compressed) => "body_compressed",
             Self::Body(UnreadBody::NotFormat(_)) => "body_not_format",
             Self::Body(UnreadBody::Stream) => "body_stream",
+            Self::NotCallName => "name_not_call_name",
+            Self::TwoSources => "two_mixins_name_calls",
         }
     }
 }
@@ -240,23 +249,27 @@ pub(crate) enum Decision<'r> {
     /// A line whose other fields match reads the body, which is not read yet.
     NeedsBody,
     /// The line of `rule` at index `line` refuses it; `unchecked` when the
-    /// line could not read what it needs.
+    /// line could not read what it needs, and `name` the call name its `call`
+    /// field matched.
     Refuse {
         rule: &'r RouteRule,
         line: usize,
         unchecked: Option<CouldNotCheck>,
+        name: Option<String>,
     },
 }
 
 /// What the refused-calls routes among `routes` whose destination covers
-/// `host` (`host:port`) for `scheme` decide for `request` with `body`. A line
-/// that covers the request refuses it before any that could not check it.
+/// `host` (`host:port`) for `scheme` decide for `request` with `body`, whose
+/// call is `call`. A line that covers the request refuses it before any that
+/// could not check it.
 pub(crate) fn check<'r>(
     routes: &'r [RouteRule],
     host: &str,
     scheme: Scheme,
     request: &ReadRequest<'_>,
     body: Body<'_>,
+    call: &crate::calls::Call,
 ) -> Decision<'r> {
     let mut needs_body = false;
     let mut unchecked = None;
@@ -270,12 +283,13 @@ pub(crate) fn check<'r>(
             .enumerate()
             .filter(|(_, line)| line_covers(line, request))
         {
-            match body_covers(line, request, body) {
-                Covers::Yes => {
+            match fields_cover(line, request, body, call) {
+                Covers::Yes(name) => {
                     return Decision::Refuse {
                         rule,
                         line: index,
                         unchecked: None,
+                        name,
                     };
                 }
                 Covers::No => {}
@@ -294,17 +308,53 @@ pub(crate) fn check<'r>(
             rule,
             line,
             unchecked: Some(reason),
+            name: None,
         },
         None => Decision::Pass,
     }
 }
 
-/// Whether a line's body fields cover a request whose head it covers.
+/// Whether a line's call and body fields cover a request whose head it
+/// covers; `Yes` with the name its `call` matched.
+#[derive(Debug, PartialEq, Eq)]
 enum Covers {
-    Yes,
+    Yes(Option<String>),
     No,
     NeedsBody,
     Unchecked(CouldNotCheck),
+}
+
+/// Whether the call and body fields of `line` cover `request` with `body`,
+/// whose call is `call`: every field it sets must. A field that does not
+/// match decides, whatever another could not read.
+fn fields_cover(
+    line: &HttpRule,
+    request: &ReadRequest<'_>,
+    body: Body<'_>,
+    call: &crate::calls::Call,
+) -> Covers {
+    use crate::calls::Call;
+    let Some(pattern) = &line.call else {
+        return body_covers(line, request, body);
+    };
+    let by_call = match call {
+        Call::Unnamed => Covers::No,
+        Call::NeedsBody => Covers::NeedsBody,
+        Call::Unknown(reason) => Covers::Unchecked(*reason),
+        Call::Named(names) => names
+            .iter()
+            .find(|name| value_matches(pattern, name, line.ignore_case))
+            .map_or(Covers::No, |name| Covers::Yes(Some(name.clone()))),
+    };
+    let by_body = body_covers(line, request, body);
+    match (by_call, by_body) {
+        (Covers::No, _) | (_, Covers::No) => Covers::No,
+        (Covers::NeedsBody, _) | (_, Covers::NeedsBody) => Covers::NeedsBody,
+        (Covers::Unchecked(reason), _) | (_, Covers::Unchecked(reason)) => {
+            Covers::Unchecked(reason)
+        }
+        (Covers::Yes(name), Covers::Yes(_)) => Covers::Yes(name),
+    }
 }
 
 /// Whether the body fields of `line` cover `request` with `body`: every field
@@ -312,7 +362,7 @@ enum Covers {
 /// not read.
 fn body_covers(line: &HttpRule, request: &ReadRequest<'_>, body: Body<'_>) -> Covers {
     if !reads_body(line) {
-        return Covers::Yes;
+        return Covers::Yes(None);
     }
     let bytes = match body {
         Body::NotRead => return Covers::NeedsBody,
@@ -353,7 +403,7 @@ fn body_covers(line: &HttpRule, request: &ReadRequest<'_>, body: Body<'_>) -> Co
     }
     match fields.into_iter().find_map(Result::err) {
         Some(reason) => Covers::Unchecked(reason),
-        None => Covers::Yes,
+        None => Covers::Yes(None),
     }
 }
 
@@ -372,13 +422,13 @@ fn names_match(
 
 /// The fields of a body read as a form, decoded as a query string is; `None`
 /// when the body is not text.
-fn form_fields(body: &[u8]) -> Option<Vec<(String, String)>> {
+pub(crate) fn form_fields(body: &[u8]) -> Option<Vec<(String, String)>> {
     std::str::from_utf8(body).ok().map(query_params)
 }
 
 /// A member of a top-level JSON object, as a value pattern reads it.
 #[derive(Debug)]
-enum JsonMember {
+pub(crate) enum JsonMember {
     /// A string by its text, or a number, `true`, `false` or `null` as written.
     Text(String),
     /// An object or an array, which only `*` matches.
@@ -388,7 +438,7 @@ enum JsonMember {
 /// The members of a body's top-level JSON object, each one written twice kept
 /// twice; none when the body is empty or JSON but not an object; `None` when
 /// it is present and not JSON.
-fn json_members(body: &[u8]) -> Option<Vec<(String, JsonMember)>> {
+pub(crate) fn json_members(body: &[u8]) -> Option<Vec<(String, JsonMember)>> {
     if body.is_empty() {
         return Some(Vec::new());
     }
@@ -547,6 +597,15 @@ pub(crate) fn covers_destination(routes: &[RouteRule], host: &str, scheme: Optio
     })
 }
 
+/// Whether a route among `routes` that covers `host` (`host:port`) for
+/// `scheme` has a line that reads `call`.
+pub(crate) fn call_lines_cover(routes: &[RouteRule], host: &str, scheme: Scheme) -> bool {
+    routes.iter().any(|rule| {
+        rule.http_rules.iter().any(|line| line.call.is_some())
+            && crate::routing::rule_covers_target(rule, host, Some(scheme))
+    })
+}
+
 /// Whether one line covers `request`: every field it sets matches.
 pub(crate) fn line_covers(line: &HttpRule, request: &ReadRequest<'_>) -> bool {
     let ignore_case = line.ignore_case;
@@ -590,7 +649,7 @@ pub(crate) fn line_covers(line: &HttpRule, request: &ReadRequest<'_>) -> bool {
 }
 
 /// Match a value pattern: `*` is any run of characters, the empty one included.
-fn value_matches(pattern: &str, value: &str, ignore_case: bool) -> bool {
+pub(crate) fn value_matches(pattern: &str, value: &str, ignore_case: bool) -> bool {
     if ignore_case {
         glob_matches(&pattern.to_lowercase(), &value.to_lowercase())
     } else {
@@ -639,7 +698,7 @@ fn path_matches(pattern: &str, path: &[String], ignore_case: bool) -> bool {
 /// The segments of `path`, normalized: escapes as [`normalize_escapes`] writes
 /// them, `.` and `..` removed, empty segments dropped. With `decode_slashes`,
 /// an encoded `/` or `\`, and a literal `\`, also separate segments.
-fn path_segments(path: &str, decode_slashes: bool) -> Vec<String> {
+pub(crate) fn path_segments(path: &str, decode_slashes: bool) -> Vec<String> {
     let mut path = normalize_escapes(path);
     if decode_slashes {
         path = path
@@ -662,7 +721,7 @@ fn path_segments(path: &str, decode_slashes: bool) -> Vec<String> {
 
 /// Decode every percent-escape of an unreserved character, and write every
 /// other one with uppercase hex. A `%` that starts no escape stays as it is.
-fn normalize_escapes(text: &str) -> String {
+pub(crate) fn normalize_escapes(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -710,7 +769,7 @@ fn percent_decode(text: &str) -> String {
 
 /// Every reading of a query string's parameters, decoded: a `+` is read both
 /// as itself and as a space, since a service may read it either way.
-fn query_params(query: &str) -> Vec<(String, String)> {
+pub(crate) fn query_params(query: &str) -> Vec<(String, String)> {
     let readings = |text: &str| {
         let mut read = vec![percent_decode(text)];
         if text.contains('+') {
@@ -733,6 +792,7 @@ fn query_params(query: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calls::Call;
     use std::collections::BTreeMap;
 
     fn line(method: Option<&str>, path: Option<&str>) -> HttpRule {
@@ -1022,6 +1082,17 @@ mod tests {
 
     /// What the refused calls `lines` decide for `head` with `body`.
     fn decide(lines: serde_json::Value, head: &str, body: Body<'_>) -> Decision<'static> {
+        decide_call(lines, head, body, &Call::Unnamed)
+    }
+
+    /// What the refused calls `lines` decide for `head` with `body`, whose
+    /// call is `call`.
+    fn decide_call(
+        lines: serde_json::Value,
+        head: &str,
+        body: Body<'_>,
+        call: &Call,
+    ) -> Decision<'static> {
         let routes: &'static [RouteRule] = Box::leak(routes(lines).into_boxed_slice());
         check(
             routes,
@@ -1029,7 +1100,126 @@ mod tests {
             Scheme::Https,
             &ReadRequest::from_head(head),
             body,
+            call,
         )
+    }
+
+    fn named(names: &[&str]) -> Call {
+        Call::Named(names.iter().map(|name| name.to_string()).collect())
+    }
+
+    /// The name and the reason of a refusal.
+    fn refused_as(verdict: &Decision<'_>) -> Option<(Option<String>, Option<CouldNotCheck>)> {
+        match verdict {
+            Decision::Refuse {
+                name, unchecked, ..
+            } => Some((name.clone(), *unchecked)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn a_call_line_refuses_when_any_name_matches_and_names_the_one_that_did() {
+        let lines = serde_json::json!([{ "call": "sts:AssumeRole*" }]);
+        let call = named(&["sts:GetCallerIdentity", "sts:AssumeRoleWithSAML"]);
+        assert_eq!(
+            refused_as(&decide_call(
+                lines.clone(),
+                FORM_POST,
+                Body::Read(b""),
+                &call
+            )),
+            Some((Some("sts:AssumeRoleWithSAML".to_string()), None))
+        );
+        let harmless = named(&["sts:GetCallerIdentity"]);
+        assert!(matches!(
+            decide_call(lines, FORM_POST, Body::Read(b""), &harmless),
+            Decision::Pass
+        ));
+    }
+
+    #[test]
+    fn a_call_line_covers_no_request_no_classifier_names() {
+        let lines = serde_json::json!([{ "call": "*" }]);
+        assert!(matches!(
+            decide_call(lines, FORM_POST, Body::Read(b""), &Call::Unnamed),
+            Decision::Pass
+        ));
+    }
+
+    #[test]
+    fn a_call_line_could_not_check_an_unknown_call_and_refuses_it() {
+        let lines = serde_json::json!([{ "method": "POST", "call": "sts:AssumeRole" }]);
+        for reason in [
+            CouldNotCheck::NotCallName,
+            CouldNotCheck::TwoSources,
+            CouldNotCheck::Body(UnreadBody::Compressed),
+        ] {
+            assert_eq!(
+                refused_as(&decide_call(
+                    lines.clone(),
+                    FORM_POST,
+                    Body::Read(b""),
+                    &Call::Unknown(reason)
+                )),
+                Some((None, Some(reason)))
+            );
+            assert!(matches!(
+                decide_call(
+                    lines.clone(),
+                    "GET / HTTP/1.1",
+                    Body::Read(b""),
+                    &Call::Unknown(reason)
+                ),
+                Decision::Pass
+            ));
+        }
+    }
+
+    #[test]
+    fn a_call_line_waits_for_the_body_its_name_needs() {
+        let lines = serde_json::json!([{ "method": "POST", "call": "sts:AssumeRole" }]);
+        assert!(matches!(
+            decide_call(lines.clone(), FORM_POST, Body::NotRead, &Call::NeedsBody),
+            Decision::NeedsBody
+        ));
+        assert!(matches!(
+            decide_call(lines, "GET / HTTP/1.1", Body::NotRead, &Call::NeedsBody),
+            Decision::Pass
+        ));
+    }
+
+    #[test]
+    fn a_call_line_with_a_body_field_needs_both_to_match() {
+        let lines = serde_json::json!([{ "call": "sts:*", "form": { "a": "b" } }]);
+        let call = named(&["sts:AssumeRole"]);
+        assert!(
+            refused_as(&decide_call(
+                lines.clone(),
+                FORM_POST,
+                Body::Read(b"a=b"),
+                &call
+            ))
+            .is_some()
+        );
+        assert!(matches!(
+            decide_call(lines.clone(), FORM_POST, Body::Read(b"a=c"), &call),
+            Decision::Pass
+        ));
+        assert!(matches!(
+            decide_call(lines, FORM_POST, Body::Read(b"a=b"), &named(&["s3:Get"])),
+            Decision::Pass
+        ));
+    }
+
+    #[test]
+    fn a_line_that_sets_only_call_holds() {
+        let line = HttpRule {
+            call: Some("sts:AssumeRole*".into()),
+            ..Default::default()
+        };
+        assert!(check_line(&line, "*.amazonaws.com").is_ok());
+        assert!(check_not_refused_call_line(&line, "*.amazonaws.com").is_ok());
     }
 
     fn refused(verdict: &Decision<'_>) -> Option<Option<CouldNotCheck>> {

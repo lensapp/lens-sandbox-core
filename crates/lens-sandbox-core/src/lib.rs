@@ -26,6 +26,8 @@ pub mod body_field;
 #[cfg(feature = "proxy")]
 pub mod ca;
 pub mod ca_env;
+#[cfg(feature = "proxy")]
+pub mod calls;
 #[cfg(feature = "channel")]
 pub mod channel;
 pub mod child_spawner;
