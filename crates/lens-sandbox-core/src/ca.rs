@@ -3,11 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair, PKCS_ECDSA_P256_SHA256,
+    BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair, PKCS_ECDSA_P256_SHA256,
     PKCS_ML_DSA_65, SignatureAlgorithm,
 };
 use rustls::SignatureScheme;
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde::{Deserialize, Serialize};
 
 const CA_BUNDLE_PATH: &str = "/etc/ssl/certs/ca-certificates.crt";
 
@@ -249,9 +251,24 @@ fn normalize_host(hostname: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// The certificates and private keys of an [`EphemeralCa`]. Whoever reads it
+/// can sign for every host that the workload talks to.
+#[derive(Serialize, Deserialize)]
+pub struct SavedCa {
+    classical: SavedAuthority,
+    post_quantum: SavedAuthority,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedAuthority {
+    cert_pem: String,
+    key_pkcs8: Vec<u8>,
+}
+
 struct Authority {
-    issuer: CertifiedIssuer<'static, KeyPair>,
-    algorithm: &'static SignatureAlgorithm,
+    issuer: Issuer<'static, KeyPair>,
+    cert: CertificateDer<'static>,
+    cert_pem: String,
 }
 
 impl Authority {
@@ -270,15 +287,40 @@ impl Authority {
         params
             .distinguished_name
             .push(rcgen::DnType::CommonName, common_name);
-        let issuer = CertifiedIssuer::self_signed(params, KeyPair::generate_for(algorithm)?)?;
-        Ok(Self { issuer, algorithm })
+        let key = KeyPair::generate_for(algorithm)?;
+        let cert = params.self_signed(&key)?;
+        Ok(Self {
+            cert: cert.der().clone(),
+            cert_pem: cert.pem(),
+            issuer: Issuer::new(params, key),
+        })
+    }
+
+    fn save(&self) -> SavedAuthority {
+        SavedAuthority {
+            cert_pem: self.cert_pem.clone(),
+            key_pkcs8: self.issuer.key().serialize_der(),
+        }
+    }
+
+    fn restore(
+        saved: SavedAuthority,
+        algorithm: &'static SignatureAlgorithm,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let key = KeyPair::from_pkcs8_der_and_sign_algo(&saved.key_pkcs8.into(), algorithm)?;
+        let cert = CertificateDer::from_pem_slice(saved.cert_pem.as_bytes())?;
+        Ok(Self {
+            issuer: Issuer::from_ca_cert_der(&cert, key)?,
+            cert,
+            cert_pem: saved.cert_pem,
+        })
     }
 
     fn certify(
         &self,
         hostname: &str,
     ) -> Result<Arc<rustls::sign::CertifiedKey>, Box<dyn std::error::Error>> {
-        let domain_key = KeyPair::generate_for(self.algorithm)?;
+        let domain_key = KeyPair::generate_for(self.issuer.key().algorithm())?;
         let mut params = CertificateParams::new(vec![hostname.to_string()])?;
         params
             .distinguished_name
@@ -297,7 +339,7 @@ impl Authority {
             .key_provider
             .load_private_key(PrivateKeyDer::Pkcs8(key_der))?;
         Ok(Arc::new(rustls::sign::CertifiedKey::new(
-            vec![cert.der().clone(), self.issuer.der().clone()],
+            vec![cert.der().clone(), self.cert.clone()],
             signing_key,
         )))
     }
@@ -334,7 +376,8 @@ impl rustls::server::ResolvesServerCert for DomainKeys {
 /// Ephemeral CA — generates its CA key pairs on construction, signs domain
 /// certs on demand. It is two CAs: ECDSA P-256 for every TLS stack, and
 /// ML-DSA-65 for the stacks that verify it. The CA private keys live only in
-/// process memory and die with the container.
+/// process memory and die with the container, unless the host saves them for a
+/// workload that continues in another process.
 pub struct EphemeralCa {
     classical: Authority,
     post_quantum: Authority,
@@ -347,15 +390,34 @@ pub struct EphemeralCa {
 impl EphemeralCa {
     /// Generate a new ephemeral CA. Call once on sandbox startup.
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let classical = Authority::new(&PKCS_ECDSA_P256_SHA256, "Lens Sandbox CA")?;
-        let post_quantum = Authority::new(&PKCS_ML_DSA_65, "Lens Sandbox ML-DSA CA")?;
-        let ca_cert_pem = format!("{}{}", classical.issuer.pem(), post_quantum.issuer.pem());
-        Ok(Self {
+        Ok(Self::of(
+            Authority::new(&PKCS_ECDSA_P256_SHA256, "Lens Sandbox CA")?,
+            Authority::new(&PKCS_ML_DSA_65, "Lens Sandbox ML-DSA CA")?,
+        ))
+    }
+
+    /// The CA that `save` gave, for a workload that already trusts it.
+    pub fn restore(saved: SavedCa) -> Result<Self, Box<dyn std::error::Error>> {
+        Ok(Self::of(
+            Authority::restore(saved.classical, &PKCS_ECDSA_P256_SHA256)?,
+            Authority::restore(saved.post_quantum, &PKCS_ML_DSA_65)?,
+        ))
+    }
+
+    pub fn save(&self) -> SavedCa {
+        SavedCa {
+            classical: self.classical.save(),
+            post_quantum: self.post_quantum.save(),
+        }
+    }
+
+    fn of(classical: Authority, post_quantum: Authority) -> Self {
+        Self {
+            ca_cert_pem: format!("{}{}", classical.cert_pem, post_quantum.cert_pem),
             classical,
             post_quantum,
-            ca_cert_pem,
             domain_cache: Mutex::new(DomainCertCache::new(CERT_CACHE_CAPACITY)),
-        })
+        }
     }
 
     /// Both CA certificates as one PEM bundle, for the workload to trust.
@@ -624,11 +686,14 @@ mod tests {
     }
 
     /// The leaf a client with `provider` gets, after it verified the chain
-    /// against the bundle the workload trusts.
-    fn served_leaf(ca: &EphemeralCa, provider: rustls::crypto::CryptoProvider) -> Vec<u8> {
+    /// against `trusted_pem`.
+    fn served_leaf(
+        ca: &EphemeralCa,
+        trusted_pem: &str,
+        provider: rustls::crypto::CryptoProvider,
+    ) -> Vec<u8> {
         let mut roots = rustls::RootCertStore::empty();
-        use rustls::pki_types::pem::PemObject;
-        for cert in rustls::pki_types::CertificateDer::pem_slice_iter(ca.ca_cert_pem().as_bytes()) {
+        for cert in CertificateDer::pem_slice_iter(trusted_pem.as_bytes()) {
             roots.add(cert.unwrap()).unwrap();
         }
         let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
@@ -676,7 +741,7 @@ mod tests {
         let ca = EphemeralCa::new().unwrap();
         let keys = ca.certified_keys_for_domain("api.example").unwrap();
         assert_eq!(
-            served_leaf(&ca, without_ml_dsa()),
+            served_leaf(&ca, ca.ca_cert_pem(), without_ml_dsa()),
             keys.classical.cert[0].to_vec()
         );
     }
@@ -686,9 +751,50 @@ mod tests {
         let ca = EphemeralCa::new().unwrap();
         let keys = ca.certified_keys_for_domain("api.example").unwrap();
         assert_eq!(
-            served_leaf(&ca, rustls::crypto::aws_lc_rs::default_provider()),
+            served_leaf(
+                &ca,
+                ca.ca_cert_pem(),
+                rustls::crypto::aws_lc_rs::default_provider()
+            ),
             keys.post_quantum.cert[0].to_vec()
         );
+    }
+
+    #[test]
+    fn a_client_that_trusts_a_ca_verifies_both_chains_of_its_restored_copy() {
+        let ca = EphemeralCa::new().unwrap();
+        let restore = |ca: &EphemeralCa| {
+            let saved = serde_json::to_string(&ca.save()).unwrap();
+            EphemeralCa::restore(serde_json::from_str(&saved).unwrap()).unwrap()
+        };
+
+        // Two times, as a workload may move again.
+        let restored = restore(&restore(&ca));
+
+        assert_eq!(restored.ca_cert_pem(), ca.ca_cert_pem());
+        let keys = restored.certified_keys_for_domain("api.example").unwrap();
+        for (provider, chain) in [
+            (without_ml_dsa(), &keys.classical),
+            (
+                rustls::crypto::aws_lc_rs::default_provider(),
+                &keys.post_quantum,
+            ),
+        ] {
+            assert_eq!(
+                served_leaf(&restored, ca.ca_cert_pem(), provider),
+                chain.cert[0].to_vec()
+            );
+        }
+    }
+
+    #[test]
+    fn a_saved_ca_with_keys_of_the_wrong_algorithm_is_refused() {
+        let mut saved = EphemeralCa::new().unwrap().save();
+        std::mem::swap(
+            &mut saved.classical.key_pkcs8,
+            &mut saved.post_quantum.key_pkcs8,
+        );
+        assert!(EphemeralCa::restore(saved).is_err());
     }
 
     #[test]
