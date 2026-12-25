@@ -1591,6 +1591,12 @@ async fn handle_http_forward(
     let header_injected = crate::mitm::inject_headers(&relative_request, &injections);
     let modified = crate::mitm::rewrite_uri_placeholders(&header_injected, &uri_placeholders);
 
+    if modified != header_injected
+        && let Some(reason) = crate::decision::ambiguous_target(&modified)
+    {
+        return refusal.deny(&mut client, reason).await;
+    }
+
     // Re-validate HTTP rules after URI placeholder rewriting (same as MITM path)
     if !uri_placeholders.is_empty() && modified != header_injected && !domain_http_rules.is_empty()
     {
@@ -8471,6 +8477,48 @@ pub(crate) mod tests {
             .await
         });
         read_response(&mut client).await
+    }
+
+    async fn plain_http_status(state: &Arc<ProxyState>, target: &str) -> String {
+        let head = format!("GET http://10.0.0.5{target} HTTP/1.1\r\nHost: 10.0.0.5\r\n\r\n");
+        let (mut client, server) = socket_pair().await;
+        let state = state.clone();
+        tokio::spawn(async move {
+            handle_http_forward(
+                server,
+                "10.0.0.5:80",
+                head.into_bytes(),
+                &state,
+                &test_actor(),
+            )
+            .await
+        });
+        let response = read_response(&mut client).await;
+        response.lines().next().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn http_forward_refuses_an_ambiguous_path_on_a_route_without_rules() {
+        let (state, _rx) = test_state();
+        state.policy.write().unwrap().default_verdict = Verdict::Allow;
+
+        let status = plain_http_status(&state, "/llm/a%2fb/../../admin").await;
+
+        assert!(status.contains("403"), "{status}");
+    }
+
+    #[tokio::test]
+    async fn http_forward_refuses_a_path_a_credential_makes_ambiguous() {
+        let (state, _rx) = test_state();
+        state.policy.write().unwrap().default_verdict = Verdict::Allow;
+        state.uri_placeholder_injections.write().unwrap().insert(
+            "10.0.0.5".into(),
+            vec![("__lens_cred:tok__".into(), "x/../../admin".into())],
+        );
+
+        let status = plain_http_status(&state, "/bot/__lens_cred:tok__/send").await;
+
+        assert!(status.contains("403"), "{status}");
     }
 
     #[tokio::test]

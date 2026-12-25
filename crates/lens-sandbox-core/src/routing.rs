@@ -1162,6 +1162,39 @@ pub fn normalize_path(path: &str) -> String {
     format!("/{}", segments.join("/"))
 }
 
+/// Whether an origin could act on another path than the one the rules judge.
+///
+/// The path goes on as the workload sent it, and servers differ on whether and
+/// when they resolve a `..`, on what a `;` or an escape such as `%3b` after it
+/// means, and on whether a `#` ends the path. An origin behind another server
+/// may decode the path more than once, so every escape is decoded too, a pass at
+/// a time. An encoded `/`, a `\` or a `//` without a `..` is judged decoded and
+/// joined, and is not refused: an origin may still read it otherwise, but an
+/// encoded `/` is in normal use, such as GitLab's project paths.
+pub(crate) fn is_ambiguous_path(path: &str) -> bool {
+    if path.contains('#') {
+        return true;
+    }
+    let mut reading = path.to_owned();
+    for _ in 0..MAX_SEPARATOR_DECODE_PASSES {
+        if has_parent_segment(&reading) {
+            return true;
+        }
+        let decoded = crate::proxy::percent_decode(&reading);
+        if decoded == reading {
+            return false;
+        }
+        reading = decoded;
+    }
+    has_parent_segment(&reading)
+}
+
+fn has_parent_segment(path: &str) -> bool {
+    decode_path_separators(path)
+        .split('/')
+        .any(|segment| segment.split([';', '%']).next() == Some(".."))
+}
+
 /// Match a name against a pattern in which `*` stands for any run of
 /// characters, including none. Every other character matches itself.
 ///
@@ -3942,6 +3975,43 @@ mod tests {
         // Uppercase hex decodes identically.
         assert_eq!(normalize_path("/api/%2E%2E/admin"), "/admin");
         assert_eq!(normalize_path("/api/v1/%2F/secret"), "/api/v1/secret");
+    }
+
+    #[test]
+    fn a_path_with_a_parent_segment_or_a_fragment_is_ambiguous() {
+        for path in [
+            "/llm/a%2fb%2Fc/../../../admin",
+            "/llm/a%5cb/../../admin",
+            "/llm/a\\b/../../admin",
+            "/llm/a%252fb/../../admin",
+            "/llm/%252e%252e/admin",
+            "/llm/%25%32%65%25%32%65/admin",
+            "/llm/%2f..%2fadmin",
+            "/llm//../../admin",
+            "/admin/x/../../llm/y",
+            "/admin/%2e%2E/llm/y",
+            "/llm/..;/admin",
+            "/llm/..;x=1/admin",
+            "/llm/..%3b/admin",
+            "/llm/..",
+            "/admin#/../llm/x",
+            "/repos/secret#/issues",
+        ] {
+            assert!(is_ambiguous_path(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_path_with_an_encoded_slash_or_dots_in_a_name_is_not_ambiguous() {
+        for path in [
+            "/api//v1/./x",
+            "/projects/group%2Fname/issues",
+            "/model/arn%3Aaws%2Fx..y/invoke",
+            "/compare/main...topic",
+            "/a/.../b%2f;v=1",
+        ] {
+            assert!(!is_ambiguous_path(path), "{path}");
+        }
     }
 
     #[test]
