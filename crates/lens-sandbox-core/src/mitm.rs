@@ -1873,6 +1873,11 @@ where
             target_host = %target_host,
             "rewrote credential placeholder(s) in request line"
         );
+        if let Some(reason) = crate::decision::ambiguous_target(&modified) {
+            return Err(facts
+                .deny(&mut tls_client, "rewritten_path_denied", reason)
+                .await);
+        }
         // Re-validate: the rewritten path (with the real credential value) must
         // still satisfy HTTP rules. A credential containing `/`, `?`, or `..`
         // could produce a different normalized path than the placeholder version
@@ -4250,6 +4255,42 @@ mod tests {
             "path traversal should be denied after normalization, got: {response}"
         );
         assert_eq!(audits[0]["result"], "failure");
+    }
+
+    #[tokio::test]
+    async fn mitm_refuses_an_ambiguous_path_on_a_route_without_rules() {
+        let (_err, response, audits) = run_mitm_harness_with_rules(
+            vec![],
+            vec![],
+            b"GET /llm/a%2fb%2fc/../../admin HTTP/1.1\r\nHost: test.example.com\r\n\r\n",
+            true,
+        )
+        .await;
+
+        assert!(response.contains("403 Forbidden"), "got: {response}");
+        assert_eq!(audits[0]["metadata"]["ambiguous_path"], true);
+    }
+
+    #[tokio::test]
+    async fn mitm_refuses_a_path_a_credential_makes_ambiguous_on_a_route_without_rules() {
+        let (_headers, _response, audits) = run_mitm_harness_full(
+            vec![],
+            vec![],
+            vec![(
+                "__lens_cred:tg__".to_string(),
+                "evil/../../admin".to_string(),
+            )],
+            b"GET /bot/__lens_cred:tg__/sendMessage HTTP/1.1\r\nHost: api.telegram.org\r\n\r\n",
+            false,
+        )
+        .await;
+
+        assert!(
+            audits
+                .iter()
+                .any(|a| a["metadata"]["rewritten_path_denied"] == true),
+            "{audits:?}"
+        );
     }
 
     #[tokio::test]

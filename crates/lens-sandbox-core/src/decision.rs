@@ -16,7 +16,7 @@ use crate::policy_schema::{GraphqlMatcher, GraphqlOperationTypeMatcher, McpMatch
 use crate::proxy::NetworkPolicy;
 use crate::routing::{
     CONFLICT_REASON, HttpRule, HttpRuleOutcome, RouteOutcome, Scheme,
-    classify_http_request_for_call, find_matching_route, normalize_path,
+    classify_http_request_for_call, find_matching_route, is_ambiguous_path, normalize_path,
 };
 
 /// A request as the proxy reads it.
@@ -145,6 +145,22 @@ pub fn decide(policy: &NetworkPolicy, request: &Request<'_>) -> Decision {
         },
         Err(Denied { reason, .. }) => Decision::Deny { reason },
     }
+}
+
+/// Why the target of a request `head` could reach another path at its origin than
+/// the one the rules judge, if it could. The head goes on as sent, so whitespace
+/// that ends the target here, such as a no-break space, may not end it there,
+/// and a control character such as a NUL may end it there.
+pub(crate) fn ambiguous_target(head: &str) -> Option<&'static str> {
+    let request_line = head.split("\r\n").next().unwrap_or_default();
+    let breaks = |c: char| c.is_whitespace() || c.is_control();
+    if request_line.matches(breaks).count() > 2 {
+        return Some("the request line has whitespace or a control character in its target");
+    }
+    let target = request_line.split_whitespace().nth(1).unwrap_or("/");
+    let path = target.split('?').next().unwrap_or(target);
+    is_ambiguous_path(path)
+        .then_some("the path has a `..` or a `#`, which servers read in different ways")
 }
 
 /// Why the plain HTTP door refuses an upgrade on a request it judges.
@@ -296,6 +312,9 @@ pub(crate) fn judge_rules<'a>(
     head: &RequestHead<'_>,
     call: &crate::calls::Call,
 ) -> Judgment<'a> {
+    if let Some(reason) = ambiguous_target(head.head) {
+        return Judgment::Decided(Err(Denied::new("ambiguous_path", reason)));
+    }
     let upgrade = crate::mitm::is_upgrade_request(head.head);
     let framing = determine_body_framing(head.head);
     let path = normalize_path(head.target.split('?').next().unwrap_or(&head.target));
@@ -435,6 +454,36 @@ mod tests {
             default_verdict: Verdict::Deny,
             ..NetworkPolicy::default()
         }
+    }
+
+    #[test]
+    fn a_target_that_its_origin_could_read_otherwise_is_denied_with_or_without_rules() {
+        let head = |target: &str| format!("GET {target} HTTP/1.1\r\nHost: api.example\r\n\r\n");
+        for target in [
+            "/llm/a%2fb/../../admin",
+            "/llm/x\u{a0}/../admin",
+            "/llm/x\u{a0}",
+            "/llm/x /admin",
+            "/llm/x\t",
+            "/llm/x\n",
+            "/llm/x/..\0",
+            "/llm/x\u{1c}",
+            "/admin#/llm",
+        ] {
+            let sent = head(target);
+            for rules in [vec![], vec![HttpRule::default()]] {
+                let judged = judge_rules(
+                    &rules,
+                    &RequestHead::as_sent(&sent),
+                    &crate::calls::Call::default(),
+                );
+                assert!(
+                    matches!(&judged, Judgment::Decided(Err(denied)) if denied.flag == "ambiguous_path"),
+                    "{target:?}: {judged:?}"
+                );
+            }
+        }
+        assert_eq!(ambiguous_target(&head("/llm/x?next=/../a#b")), None);
     }
 
     fn route(verdict: &str, rules: Value) -> Value {
