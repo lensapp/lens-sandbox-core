@@ -1195,12 +1195,26 @@ fn has_parent_segment(path: &str) -> bool {
     decode_path_separators(path)
         .split('/')
         .filter_map(|segment| segment.strip_prefix(".."))
-        .any(|rest| rest.trim().is_empty() || rest.starts_with(ends_a_name))
+        .any(|rest| ends_the_name(rest) || ends_the_name(&as_utf8(rest)))
 }
 
-/// Whether some servers end a path segment's name at `c`.
-fn ends_a_name(c: char) -> bool {
-    matches!(c, ';' | '?' | '#') || c.is_control()
+/// Whether some servers end a path segment's name where `rest` begins.
+fn ends_the_name(rest: &str) -> bool {
+    rest.trim().is_empty()
+        || rest.starts_with(|c: char| matches!(c, ';' | '?' | '#') || c.is_control())
+}
+
+/// Decoded bytes held one character each, read as UTF-8. A character that the
+/// workload sent unencoded, above U+00FF, stays as it is.
+fn as_utf8(held: &str) -> String {
+    let mut bytes = Vec::with_capacity(held.len());
+    for c in held.chars() {
+        match u8::try_from(c) {
+            Ok(byte) => bytes.push(byte),
+            Err(_) => bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Match a name against a pattern in which `*` stands for any run of
@@ -4003,6 +4017,13 @@ mod tests {
             "/llm/..%3b/admin",
             "/llm/..%00/admin",
             "/llm/..%20/admin",
+            "/llm/..%A0/admin",
+            "/llm/..%C2%A0/admin",
+            "/llm/..%E3%80%80/admin",
+            "/llm/..%25C2%25A0/admin",
+            "/llm/..%C2%80x/admin",
+            "/llm/..%C2%80%FF/admin",
+            "/llm/..%C2%85中/admin",
             "/llm/..%23/admin",
             "/llm/..%253b/admin",
             "/llm/%%32e%%32e/admin",
