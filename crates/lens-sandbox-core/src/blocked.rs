@@ -52,6 +52,9 @@ pub(crate) enum BlockReason {
     /// The destination is on the metadata floor, a link-local address or an
     /// instance metadata service, which no rule opens.
     InstanceMetadata,
+    /// Servers could read the request's target in different ways (see
+    /// [`crate::decision::ambiguous_target`]), so no rule opens it.
+    AmbiguousTarget,
     /// The request is one of a `deny` rule's refused calls (see
     /// [`crate::refused_call`]); `note`, from the rule's refusal, says whose,
     /// `unchecked` why the line that refused it could not check it, and `by`
@@ -93,6 +96,7 @@ impl BlockReason {
             Self::PlaceholderOffHost { .. } => "placeholder-off-host",
             Self::PlaceholderNoGrant => "placeholder-no-grant",
             Self::InstanceMetadata => "instance-metadata",
+            Self::AmbiguousTarget => "ambiguous-target",
             Self::RefusedCall { .. } => "refused-call",
         }
     }
@@ -208,6 +212,11 @@ impl BlockReason {
             }
             Self::InstanceMetadata => Some(
                 "Link-local and instance metadata addresses are never reachable from a sandbox",
+            ),
+            Self::AmbiguousTarget => Some(
+                "Its path has a `..` segment or a `#`, or its request line is not a method, a \
+                 target and a version with one space between them, as sent or with its credential; \
+                 servers read these in different ways, so no rule can allow it",
             ),
             _ => None,
         }
@@ -589,6 +598,7 @@ pub(crate) mod tests {
             ),
             (BlockReason::PlaceholderNoGrant, "placeholder-no-grant"),
             (BlockReason::InstanceMetadata, "instance-metadata"),
+            (BlockReason::AmbiguousTarget, "ambiguous-target"),
             (
                 BlockReason::RefusedCall {
                     note: None,

@@ -147,21 +147,34 @@ pub fn decide(policy: &NetworkPolicy, request: &Request<'_>) -> Decision {
     }
 }
 
+/// The audit flag of a request refused for its [`ambiguous_target`].
+pub(crate) const AMBIGUOUS_PATH: &str = "ambiguous_path";
+
 /// Why the target of a request `head` could reach another path at its origin than
 /// the one the rules judge, if it could. The head goes on as sent, so whitespace
 /// that ends the target here, such as a no-break space, may not end it there,
-/// and a control character such as a NUL may end it there.
+/// and a control character such as a NUL may end it there. A server may skip an
+/// empty first line and read the next one as the request line.
 pub(crate) fn ambiguous_target(head: &str) -> Option<&'static str> {
     let request_line = head.split("\r\n").next().unwrap_or_default();
     let breaks = |c: char| c.is_whitespace() || c.is_control();
-    if request_line.matches(breaks).count() > 2 {
-        return Some("the request line has whitespace or a control character in its target");
+    let words: Vec<&str> = request_line.split(' ').collect();
+    let &[_, target, _] = words.as_slice() else {
+        return Some(NOT_A_REQUEST_LINE);
+    };
+    if words
+        .iter()
+        .any(|word| word.is_empty() || word.contains(breaks))
+    {
+        return Some(NOT_A_REQUEST_LINE);
     }
-    let target = request_line.split_whitespace().nth(1).unwrap_or("/");
     let path = target.split('?').next().unwrap_or(target);
     is_ambiguous_path(path)
         .then_some("the path has a `..` or a `#`, which servers read in different ways")
 }
+
+const NOT_A_REQUEST_LINE: &str =
+    "the request line is not a method, a target and a version with one space between them";
 
 /// Why the plain HTTP door refuses an upgrade on a request it judges.
 pub(crate) const PLAIN_UPGRADE_REASON: &str =
@@ -313,7 +326,7 @@ pub(crate) fn judge_rules<'a>(
     call: &crate::calls::Call,
 ) -> Judgment<'a> {
     if let Some(reason) = ambiguous_target(head.head) {
-        return Judgment::Decided(Err(Denied::new("ambiguous_path", reason)));
+        return Judgment::Decided(Err(Denied::new(AMBIGUOUS_PATH, reason)));
     }
     let upgrade = crate::mitm::is_upgrade_request(head.head);
     let framing = determine_body_framing(head.head);
@@ -484,6 +497,10 @@ mod tests {
             }
         }
         assert_eq!(ambiguous_target(&head("/llm/x?next=/../a#b")), None);
+        for before in ["\r\n", "\n", " \r\n", "x\r\n"] {
+            let sent = format!("{before}{}", head("/llm/../admin"));
+            assert!(ambiguous_target(&sent).is_some(), "{sent:?}");
+        }
     }
 
     fn route(verdict: &str, rules: Value) -> Value {
