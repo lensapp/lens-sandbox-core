@@ -1104,6 +1104,16 @@ fn decode_path_separators(path: &str) -> String {
 }
 
 fn decode_separators_once(input: &str) -> String {
+    decode_escapes_once(input, |byte| match byte {
+        b'.' => Some('.'),
+        b'/' | b'\\' => Some('/'),
+        b'%' => Some('%'),
+        _ => None,
+    })
+}
+
+/// Decode each escape that `decode` gives a character for, in one pass.
+fn decode_escapes_once(input: &str, decode: impl Fn(u8) -> Option<char>) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut result = String::with_capacity(input.len());
     let mut i = 0;
@@ -1121,8 +1131,9 @@ fn decode_separators_once(input: &str) -> String {
             && chars[i + 2].is_ascii_hexdigit()
         {
             let hex: String = [chars[i + 1], chars[i + 2]].iter().collect();
-            if let Some(sep) = decode_separator_byte(&hex) {
-                result.push(sep);
+            let byte = u8::from_str_radix(&hex, 16).ok();
+            if let Some(decoded) = byte.and_then(&decode) {
+                result.push(decoded);
                 i += 3;
                 continue;
             }
@@ -1131,15 +1142,6 @@ fn decode_separators_once(input: &str) -> String {
         i += 1;
     }
     result
-}
-
-fn decode_separator_byte(hex: &str) -> Option<char> {
-    match hex.to_ascii_lowercase().as_str() {
-        "2e" => Some('.'),
-        "2f" | "5c" => Some('/'),
-        "25" => Some('%'),
-        _ => None,
-    }
 }
 
 /// Normalize a URL path for safe matching: decode percent-encoded separators,
@@ -1180,7 +1182,7 @@ pub(crate) fn is_ambiguous_path(path: &str) -> bool {
         if has_parent_segment(&reading) {
             return true;
         }
-        let decoded = crate::proxy::percent_decode(&reading);
+        let decoded = decode_escapes_once(&reading, |byte| Some(char::from(byte)));
         if decoded == reading {
             return false;
         }
@@ -1192,7 +1194,13 @@ pub(crate) fn is_ambiguous_path(path: &str) -> bool {
 fn has_parent_segment(path: &str) -> bool {
     decode_path_separators(path)
         .split('/')
-        .any(|segment| segment.split([';', '%']).next() == Some(".."))
+        .filter_map(|segment| segment.strip_prefix(".."))
+        .any(|rest| rest.trim().is_empty() || rest.starts_with(ends_a_name))
+}
+
+/// Whether some servers end a path segment's name at `c`.
+fn ends_a_name(c: char) -> bool {
+    matches!(c, ';' | '?' | '#') || c.is_control()
 }
 
 /// Match a name against a pattern in which `*` stands for any run of
@@ -3993,6 +4001,11 @@ mod tests {
             "/llm/..;/admin",
             "/llm/..;x=1/admin",
             "/llm/..%3b/admin",
+            "/llm/..%00/admin",
+            "/llm/..%20/admin",
+            "/llm/..%23/admin",
+            "/llm/..%253b/admin",
+            "/llm/%%32e%%32e/admin",
             "/llm/..",
             "/admin#/../llm/x",
             "/repos/secret#/issues",
@@ -4009,6 +4022,9 @@ mod tests {
             "/model/arn%3Aaws%2Fx..y/invoke",
             "/compare/main...topic",
             "/a/.../b%2f;v=1",
+            "/reports/..%20draft.txt",
+            "/reports/..%C3%A9.txt",
+            "/reports/..draft",
         ] {
             assert!(!is_ambiguous_path(path), "{path}");
         }

@@ -1172,6 +1172,29 @@ impl RequestFacts<'_, '_> {
         reason.into()
     }
 
+    /// Refuse this request for its target, as [`Self::deny`] does. The answer
+    /// names the target as sent: `path` is resolved, and would not show the `..`.
+    async fn deny_ambiguous<C>(
+        &self,
+        tls_client: &mut C,
+        flag: &'static str,
+        reason: &str,
+    ) -> Box<dyn std::error::Error + Send + Sync>
+    where
+        C: AsyncWrite + Unpin,
+    {
+        self.record_refusal(flag, reason, 403);
+        let answer = crate::proxy::refusal_for_head(
+            self.ctx.state.block_label(),
+            crate::blocked::BlockReason::AmbiguousTarget,
+            self.target_host,
+            self.head,
+        );
+        tls_client.write_all(&answer).await.ok();
+        tls_client.shutdown().await.ok();
+        reason.into()
+    }
+
     /// Refuse a request that carries a placeholder it may not carry here:
     /// record why, tell the client, and end the session. Nothing is dialled.
     async fn refuse_placeholder<C>(
@@ -1618,6 +1641,11 @@ where
         .await
         {
             Ok(admitted) => (admitted.frames.into_iter().cloned().collect(), admitted.mcp),
+            Err(denied) if denied.flag == crate::decision::AMBIGUOUS_PATH => {
+                return Err(facts
+                    .deny_ambiguous(&mut tls_client, denied.flag, &denied.reason)
+                    .await);
+            }
             Err(denied) => {
                 return Err(facts
                     .deny(&mut tls_client, denied.flag, &denied.reason)
@@ -1875,7 +1903,7 @@ where
         );
         if let Some(reason) = crate::decision::ambiguous_target(&modified) {
             return Err(facts
-                .deny(&mut tls_client, "rewritten_path_denied", reason)
+                .deny_ambiguous(&mut tls_client, "rewritten_path_denied", reason)
                 .await);
         }
         // Re-validate: the rewritten path (with the real credential value) must
@@ -4268,12 +4296,34 @@ mod tests {
         .await;
 
         assert!(response.contains("403 Forbidden"), "got: {response}");
+        assert!(
+            response.contains("X-Sandbox-Blocked: ambiguous-target"),
+            "got: {response}"
+        );
+        assert!(
+            response.contains("/llm/a%2fb%2fc/../../admin"),
+            "got: {response}"
+        );
+        assert_eq!(audits[0]["metadata"]["ambiguous_path"], true);
+    }
+
+    #[tokio::test]
+    async fn mitm_refuses_an_empty_line_before_the_request_line() {
+        let (_err, response, audits) = run_mitm_harness_with_rules(
+            vec![],
+            vec![],
+            b"\r\nGET /llm/../admin HTTP/1.1\r\nHost: test.example.com\r\n\r\n",
+            true,
+        )
+        .await;
+
+        assert!(response.contains("403 Forbidden"), "got: {response}");
         assert_eq!(audits[0]["metadata"]["ambiguous_path"], true);
     }
 
     #[tokio::test]
     async fn mitm_refuses_a_path_a_credential_makes_ambiguous_on_a_route_without_rules() {
-        let (_headers, _response, audits) = run_mitm_harness_full(
+        let (_headers, response, audits) = run_mitm_harness_full(
             vec![],
             vec![],
             vec![(
@@ -4285,6 +4335,11 @@ mod tests {
         )
         .await;
 
+        assert!(
+            response.contains("X-Sandbox-Blocked: ambiguous-target"),
+            "got: {response}"
+        );
+        assert!(!response.contains("evil"), "got: {response}");
         assert!(
             audits
                 .iter()

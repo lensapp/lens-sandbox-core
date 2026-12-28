@@ -1348,6 +1348,26 @@ impl ForwardRequest<'_> {
         client: &mut TcpStream,
         detail: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.deny_as(client, crate::blocked::BlockReason::PolicyDeny, detail)
+            .await
+    }
+
+    /// Refuse this request for its target, which no Allow in the dialog opens.
+    async fn deny_ambiguous(
+        &self,
+        client: &mut TcpStream,
+        detail: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.deny_as(client, crate::blocked::BlockReason::AmbiguousTarget, detail)
+            .await
+    }
+
+    async fn deny_as(
+        &self,
+        client: &mut TcpStream,
+        reason: crate::blocked::BlockReason,
+        detail: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         tracing::info!(
             target = %self.target_host,
             method = %self.method,
@@ -1360,11 +1380,10 @@ impl ForwardRequest<'_> {
             self.target_host,
             self.method,
             self.path,
-            "policy-deny",
+            reason.code(),
             self.actor,
         );
-        self.refuse(client, crate::blocked::BlockReason::PolicyDeny)
-            .await
+        self.refuse(client, reason).await
     }
 
     /// Tell the client policy refused this request, for `reason`.
@@ -1571,6 +1590,9 @@ async fn handle_http_forward(
     .await
     {
         Ok(admitted) => admitted.mcp,
+        Err(denied) if denied.flag == crate::decision::AMBIGUOUS_PATH => {
+            return refusal.deny_ambiguous(&mut client, &denied.reason).await;
+        }
         Err(denied) => return refusal.deny(&mut client, &denied.reason).await,
     };
 
@@ -1594,7 +1616,7 @@ async fn handle_http_forward(
     if modified != header_injected
         && let Some(reason) = crate::decision::ambiguous_target(&modified)
     {
-        return refusal.deny(&mut client, reason).await;
+        return refusal.deny_ambiguous(&mut client, reason).await;
     }
 
     // Re-validate HTTP rules after URI placeholder rewriting (same as MITM path)
@@ -4533,6 +4555,7 @@ pub(crate) fn emit_refused_https(
         BlockReason::PolicyDeny
         | BlockReason::BinaryNotAllowed
         | BlockReason::InstanceMetadata
+        | BlockReason::AmbiguousTarget
         | BlockReason::RefusedCall { .. } => Some(block.code()),
         BlockReason::ConnectorElsewhere { .. } => Some(BlockReason::PolicyDeny.code()),
         BlockReason::UpstreamPolicy => None,
@@ -8479,7 +8502,7 @@ pub(crate) mod tests {
         read_response(&mut client).await
     }
 
-    async fn plain_http_status(state: &Arc<ProxyState>, target: &str) -> String {
+    async fn plain_http_answer_to(state: &Arc<ProxyState>, target: &str) -> String {
         let head = format!("GET http://10.0.0.5{target} HTTP/1.1\r\nHost: 10.0.0.5\r\n\r\n");
         let (mut client, server) = socket_pair().await;
         let state = state.clone();
@@ -8493,18 +8516,28 @@ pub(crate) mod tests {
             )
             .await
         });
-        let response = read_response(&mut client).await;
+        read_response(&mut client).await
+    }
+
+    async fn plain_http_status(state: &Arc<ProxyState>, target: &str) -> String {
+        let response = plain_http_answer_to(state, target).await;
         response.lines().next().unwrap_or_default().to_string()
     }
 
     #[tokio::test]
     async fn http_forward_refuses_an_ambiguous_path_on_a_route_without_rules() {
-        let (state, _rx) = test_state();
+        let (state, mut rx) = test_state();
         state.policy.write().unwrap().default_verdict = Verdict::Allow;
 
-        let status = plain_http_status(&state, "/llm/a%2fb/../../admin").await;
+        let response = plain_http_answer_to(&state, "/llm/a%2fb/../../admin").await;
 
-        assert!(status.contains("403"), "{status}");
+        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        assert!(
+            response.contains("10.0.0.5/llm/a%2fb/../../admin (reason: ambiguous-target)"),
+            "{response}"
+        );
+        let event: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(event["metadata"]["reason"], "ambiguous-target");
     }
 
     #[tokio::test]
