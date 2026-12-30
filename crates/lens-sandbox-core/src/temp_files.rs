@@ -14,7 +14,7 @@ use crate::protocol::{FileOwner, PolicyFileResult, Redacted, TempFile};
 const DEFAULT_ROOT: &str = "/tmp";
 /// The guest init mounts a root-owned tmpfs here, so the workload that owns `/run` cannot rename it away.
 const SECRETS_ROOT: &str = "/run/secrets";
-const DEFAULT_FILE_MODE: u32 = 0o600;
+pub(crate) const DEFAULT_FILE_MODE: u32 = 0o600;
 const STAGING_PREFIX: &str = ".lns-policy-";
 /// A directory the root supervisor creates under the shared `/tmp` root is only
 /// a path-prefix waypoint to a file that gets chowned to the unprivileged

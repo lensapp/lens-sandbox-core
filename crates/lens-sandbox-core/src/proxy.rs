@@ -268,6 +268,8 @@ pub struct ProxyState {
     /// Every placeholder the policy granted, with the hosts its credential
     /// names; the MITM refuses one it finds on a request to another host.
     pub(crate) granted_placeholders: RwLock<crate::placeholder_guard::Granted>,
+    /// The values the policy gave the sandbox, which no record may hold.
+    pub(crate) known_values: RwLock<crate::audited_request::KnownValues>,
     /// Domain patterns of credential injections that are still unarmed
     /// (empty `value`), sourced from [`crate::policy_schema::CredentialInjection::unarmed_domain`]
     /// on each policy apply. A CONNECT target matching any of these is MITM'd
@@ -399,6 +401,20 @@ impl ProxyState {
             .unwrap()
             .keys()
             .any(|pattern| crate::routing::injection_matches(pattern, target_host))
+    }
+
+    /// The request `method` `target` to `host`, as a record keeps it (see
+    /// [`crate::audited_request`]).
+    pub(crate) fn audited_request(
+        &self,
+        host: &str,
+        method: &str,
+        target: &str,
+    ) -> crate::audited_request::AuditedRequest {
+        self.known_values
+            .read()
+            .unwrap()
+            .audited(host, method, target)
     }
 
     /// Name the embedding product in every block response: `Forbidden by
@@ -884,6 +900,7 @@ impl ProxyState {
             credential_pending: std::sync::Mutex::new(crate::gate::PendingTable::new()),
             placeholder_index: RwLock::new(HashMap::new()),
             granted_placeholders: RwLock::new(crate::placeholder_guard::Granted::default()),
+            known_values: RwLock::default(),
             unarmed_credential_domains: RwLock::new(Vec::new()),
             decision_timeout: std::sync::RwLock::new(crate::gate::DECISION_TIMEOUT),
             upstream_connect_timeout: std::sync::RwLock::new(UPSTREAM_CONNECT_TIMEOUT),
@@ -1368,11 +1385,14 @@ impl ForwardRequest<'_> {
         reason: crate::blocked::BlockReason,
         detail: &str,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let shown = self
+            .state
+            .audited_request(self.target_host, self.method, self.path);
         tracing::info!(
             target = %self.target_host,
-            method = %self.method,
-            path = %self.path,
-            detail,
+            method = %shown.method(),
+            path = %shown.path(),
+            detail = %self.state.known_values.read().unwrap().redact(detail),
             "HTTP forward proxy request denied by policy rules"
         );
         emit_policy_deny_http(
@@ -1465,12 +1485,13 @@ async fn handle_http_forward(
             refusal: Some(block),
             ..
         }) => {
-            tracing::info!(target = %target_host, method = %method, path = %raw_no_query, "HTTP forward proxy request is a refused call");
+            let shown = state.audited_request(target_host, method, &path);
+            tracing::info!(target = %target_host, method = %shown.method(), path = %shown.path(), "HTTP forward proxy request is a refused call");
             emit_http_refusal(
                 state,
                 target_host,
                 method,
-                raw_no_query,
+                &path,
                 block.audit_metadata(),
                 actor,
             );
@@ -1714,11 +1735,13 @@ async fn handle_http_forward(
             return Ok(());
         }
         Verdict::Ask => {
-            let action_str = format!("{method} http://{target_host}{path}");
+            let shown = state.audited_request(target_host, method, &path);
+            let action_str = format!("{} http://{target_host}{}", shown.method(), shown.path());
             let key = gate_key(target_host);
-            let decision = crate::gate::gate_or_deny(
+            let decision = crate::gate::gate_request_or_deny(
                 state,
                 &key,
+                &format!("{method} http://{target_host}{path}"),
                 &action_str,
                 "policy-ambiguous",
                 crate::protocol::Treatment::Inspected,
@@ -2571,7 +2594,7 @@ async fn handle_https_forward(
     // The parser only hands this door a URL it could split.
     let Some((authority, path)) = split_absolute_url(raw_url, "https://") else {
         client.write_all(BAD_REQUEST_RESPONSE).await?;
-        return Err(format!("not an absolute https URL: {raw_url}").into());
+        return Err("not an absolute https URL".into());
     };
 
     // A refused call is checked before every other rule, as on the plain
@@ -2779,18 +2802,12 @@ pub(crate) fn audit_failed_dial(
             emit_policy_deny_connect(state, &refusal.destination, refusal.reason, actor)
         }
         DialAudit::Error(502) => {
-            let host = extract_hostname(target_host);
             emit_audit_action_with_metadata(
                 state,
                 "error",
                 502,
                 Some(failed_dial_metadata(error).into()),
-                RequestFacts {
-                    action: &format!("CONNECT {target_host}"),
-                    method: "CONNECT",
-                    host: &host,
-                    path: None,
-                },
+                RequestFacts::connect(target_host),
                 actor,
             );
         }
@@ -4349,15 +4366,36 @@ fn send_failure_event(state: &Arc<ProxyState>, event: serde_json::Value) {
     }
 }
 
-/// The audit facts for one egress request: the legacy combined `action` string
-/// plus the structured fields the host reads instead of re-parsing it. `host`
-/// is the bare hostname (no port); `path`
-/// is `None` for CONNECT tunnels, which have none.
+/// One egress request as the door read it. The event names it by the combined
+/// `action` string and by structured fields, `host` without its port, and
+/// keeps of its address what [`crate::audited_request`] says.
 struct RequestFacts<'a> {
-    action: &'a str,
     method: &'a str,
-    host: &'a str,
-    path: Option<&'a str>,
+    target_host: &'a str,
+    /// The scheme and the request target, query and all. `None` for a CONNECT
+    /// tunnel, which has none.
+    target: Option<(&'static str, &'a str)>,
+    longest_path: usize,
+}
+
+impl<'a> RequestFacts<'a> {
+    fn connect(target_host: &'a str) -> Self {
+        Self {
+            method: "CONNECT",
+            target_host,
+            target: None,
+            longest_path: usize::MAX,
+        }
+    }
+
+    fn http(target_host: &'a str, method: &'a str, target: &'a str) -> Self {
+        Self {
+            method,
+            target_host,
+            target: Some(("http://", target)),
+            longest_path: usize::MAX,
+        }
+    }
 }
 
 /// Emit an audit event for a CONNECT tunnel request.
@@ -4368,17 +4406,11 @@ pub(crate) fn emit_audit(
     status_code: u16,
     actor: &crate::peer_process::ActorContext,
 ) {
-    let host = extract_hostname(target_host);
     emit_audit_action(
         state,
         result,
         status_code,
-        RequestFacts {
-            action: &format!("CONNECT {target_host}"),
-            method: "CONNECT",
-            host: &host,
-            path: None,
-        },
+        RequestFacts::connect(target_host),
         actor,
     );
 }
@@ -4392,18 +4424,12 @@ fn emit_failed_http_dial(
     error: &std::io::Error,
     actor: &crate::peer_process::ActorContext,
 ) {
-    let host = extract_hostname(target_host);
     emit_audit_action_with_metadata(
         state,
         "error",
         502,
         Some(failed_dial_metadata(error).into()),
-        RequestFacts {
-            action: &format!("{method} http://{target_host}{path}"),
-            method,
-            host: &host,
-            path: Some(path),
-        },
+        RequestFacts::http(target_host, method, path),
         actor,
     );
 }
@@ -4417,17 +4443,11 @@ fn emit_http_audit(
     status_code: u16,
     actor: &crate::peer_process::ActorContext,
 ) {
-    let host = extract_hostname(target_host);
     emit_audit_action(
         state,
         result,
         status_code,
-        RequestFacts {
-            action: &format!("{method} http://{target_host}{path}"),
-            method,
-            host: &host,
-            path: Some(path),
-        },
+        RequestFacts::http(target_host, method, path),
         actor,
     );
 }
@@ -4441,7 +4461,6 @@ fn emit_http_success(
     call: &crate::calls::Call,
     actor: &crate::peer_process::ActorContext,
 ) {
-    let host = extract_hostname(target_host);
     let mut metadata = serde_json::Map::new();
     call.record(&mut metadata);
     emit_audit_action_with_metadata(
@@ -4449,12 +4468,7 @@ fn emit_http_success(
         "success",
         200,
         (!metadata.is_empty()).then(|| metadata.into()),
-        RequestFacts {
-            action: &format!("{method} http://{target_host}{path}"),
-            method,
-            host: &host,
-            path: Some(path),
-        },
+        RequestFacts::http(target_host, method, path),
         actor,
     );
 }
@@ -4484,19 +4498,27 @@ fn emit_audit_action_with_metadata(
     facts: RequestFacts<'_>,
     actor: &crate::peer_process::ActorContext,
 ) {
+    let authority = crate::audited_request::audited_authority(facts.target_host);
+    let (scheme, target) = facts.target.unwrap_or_default();
+    let request = state
+        .audited_request(facts.target_host, facts.method, target)
+        .cut_to(facts.longest_path);
     let mut event = serde_json::json!({
         "type": "audit_event",
         "source": "sandbox-proxy",
-        "action": facts.action,
-        "method": facts.method,
-        "host": facts.host,
+        "action": format!("{} {scheme}{authority}{}", request.method(), request.path()),
+        "method": request.method(),
+        "host": extract_hostname(&authority),
         "result": result,
         "status_code": status_code,
     });
-    if let Some(path) = facts.path {
-        event["path"] = serde_json::Value::from(path);
+    if facts.target.is_some() {
+        event["path"] = serde_json::Value::from(request.path());
     }
-    if let Some(meta) = metadata {
+    if let Some(mut meta) = metadata {
+        if let Some(meta) = meta.as_object_mut() {
+            state.known_values.read().unwrap().redact_metadata(meta);
+        }
         event["metadata"] = meta;
     }
     if let Some(obj) = event.as_object_mut() {
@@ -4519,18 +4541,12 @@ pub(crate) fn emit_policy_deny_connect(
     reason: &str,
     actor: &crate::peer_process::ActorContext,
 ) {
-    let host = extract_hostname(target_host);
     emit_audit_action_with_metadata(
         state,
         "failure",
         403,
         Some(serde_json::json!({ "reason": reason })),
-        RequestFacts {
-            action: &format!("CONNECT {target_host}"),
-            method: "CONNECT",
-            host: &host,
-            path: None,
-        },
+        RequestFacts::connect(target_host),
         actor,
     );
 }
@@ -4575,17 +4591,16 @@ pub(crate) fn emit_refused_https(
         BlockReason::RefusedCall { .. } => Some(block.audit_metadata()),
         _ => reason.map(|reason| serde_json::json!({ "reason": reason })),
     };
-    let host = extract_hostname(target_host);
     emit_audit_action_with_metadata(
         state,
         "failure",
         403,
         metadata,
         RequestFacts {
-            action: &format!("{} https://{target_host}{}", request.method, request.path),
             method: &request.method,
-            host: &host,
-            path: Some(&request.path),
+            target_host,
+            target: Some(("https://", &request.path)),
+            longest_path: crate::blocked::MAX_FIELD_BYTES,
         },
         actor,
     );
@@ -4620,18 +4635,12 @@ fn emit_http_refusal(
     metadata: serde_json::Value,
     actor: &crate::peer_process::ActorContext,
 ) {
-    let host = extract_hostname(target_host);
     emit_audit_action_with_metadata(
         state,
         "failure",
         403,
         Some(metadata),
-        RequestFacts {
-            action: &format!("{method} http://{target_host}{path}"),
-            method,
-            host: &host,
-            path: Some(path),
-        },
+        RequestFacts::http(target_host, method, path),
         actor,
     );
 }
@@ -4731,6 +4740,11 @@ pub(crate) fn validate_connect_target(
     if target_is_instance_metadata(target) {
         return Err("CONNECT to instance metadata denied".into());
     }
+    // Such a target names no host, or another than a reader of its audit event
+    // would think, and a part of it may be a password.
+    if crate::audited_request::audited_authority(target) != target {
+        return Err("CONNECT target is not a host and a port".into());
+    }
     let hostname = target_hostname(target);
     // Block localhost hostnames (not just IPs)
     let lower = hostname.to_ascii_lowercase();
@@ -4792,7 +4806,7 @@ async fn read_proxy_request_unbuffered(
 
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 3 {
-        return Err(format!("invalid request: {request_line}").into());
+        return Err("invalid request line".into());
     }
 
     if parts[0] == "CONNECT" {
@@ -4814,7 +4828,7 @@ async fn read_proxy_request_unbuffered(
             header_bytes,
         })
     } else {
-        Err(format!("not a proxy request (relative URL or unsupported URL): {request_line}").into())
+        Err("not a proxy request (relative URL or unsupported URL)".into())
     }
 }
 
@@ -5104,6 +5118,8 @@ pub(crate) fn extract_port(target: &str, default: u16) -> u16 {
 pub(crate) mod tests {
     use super::*;
 
+    #[path = "audited_target_tests.rs"]
+    mod audited_target;
     #[path = "dial_failure_tests.rs"]
     mod dial_failure;
     #[path = "refused_call_tests.rs"]
@@ -7130,6 +7146,40 @@ pub(crate) mod tests {
                 refusal: None,
                 id: None,
             });
+    }
+
+    /// Every log line this thread writes until the guard is dropped.
+    pub(crate) fn captured_log() -> (
+        tracing::subscriber::DefaultGuard,
+        Arc<std::sync::Mutex<Vec<u8>>>,
+    ) {
+        struct Lines(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Lines {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        // With one subscriber alone, a log line that another test's thread reaches
+        // first is cached as off for every thread.
+        static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_writer(std::io::sink)
+                .finish()
+                .into()
+        });
+        std::sync::LazyLock::force(&SECOND);
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let written = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || Lines(written.clone()))
+            .finish();
+        (tracing::subscriber::set_default(subscriber), lines)
     }
 
     /// A catch-all allow whose HTTP rules permit read-only GraphQL only.
@@ -10339,7 +10389,7 @@ pub(crate) mod tests {
         assert_eq!(
             named,
             [
-                r#""POST" "/bot__lens_cred__/sendMessage""#.to_string(),
+                r#""POST" "/botREDACTED/sendMessage""#.to_string(),
                 format!(r#""GET" "/{}""#, "é".repeat(127)),
             ]
         );
@@ -10381,7 +10431,7 @@ pub(crate) mod tests {
                 Some("policy-deny"),
                 &test_actor(),
                 "POST",
-                "/bot__lens_cred__/sendMessage"
+                "/botREDACTED/sendMessage"
             )]
         );
     }

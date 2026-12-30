@@ -229,7 +229,7 @@ pub(crate) const BLOCKED_FIELD: &str = "X-Sandbox-Blocked";
 
 /// Longest method, host or path the body repeats. A real one is far shorter,
 /// and the client sent it, so the body never has to carry more of it than this.
-const MAX_FIELD_BYTES: usize = 256;
+pub(crate) const MAX_FIELD_BYTES: usize = 256;
 
 /// Longest note a rule's refusal may carry.
 pub(crate) const MAX_NOTE_BYTES: usize = 256;
@@ -374,12 +374,11 @@ const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a refused TLS session may take, from the ClientHello to the answer.
 pub(crate) const DENIED_TUNNEL_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The request a refused TLS session carried, as its audit event names it.
-#[derive(Debug)]
+/// The request a refused TLS session carried, for its audit event to name.
 pub(crate) struct SeenRequest {
     pub(crate) method: String,
-    /// The path without its query, placeholders redacted as in the body, cut
-    /// to [`MAX_FIELD_BYTES`] on a character boundary.
+    /// The request target, query and all. The event drops the query, redacts
+    /// the path and then cuts it to [`MAX_FIELD_BYTES`].
     pub(crate) path: String,
 }
 
@@ -394,13 +393,11 @@ impl SeenRequest {
         Some(Self::new(method, path))
     }
 
-    /// The request `method` to `path`, its path kept as the event names it.
+    /// The request `method` to `path`.
     pub(crate) fn new(method: &str, path: &str) -> Self {
-        let mut path = redact_placeholders(without_query(path));
-        path.truncate(path.floor_char_boundary(MAX_FIELD_BYTES));
         Self {
             method: method.to_string(),
-            path,
+            path: path.to_string(),
         }
     }
 }
@@ -973,7 +970,16 @@ pub(crate) mod tests {
             ),
         ] {
             let seen = SeenRequest::from_head(head).unwrap();
-            assert_eq!(seen.path, path, "{head}");
+            let (state, mut rx) = crate::proxy::tests::test_state();
+            crate::proxy::emit_refused_https(
+                &state,
+                "h:443",
+                &BlockReason::PolicyDeny,
+                Some(&seen),
+                &crate::peer_process::ActorContext::unattributed(),
+            );
+            let event: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(event["path"], path, "{head}");
             let response = String::from_utf8(crate::proxy::refusal_for_head(
                 None,
                 BlockReason::PolicyDeny,
