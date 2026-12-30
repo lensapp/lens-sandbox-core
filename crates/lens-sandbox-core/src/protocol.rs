@@ -30,7 +30,11 @@ pub struct TempFile {
     /// Mutually exclusive with `content`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content_b64: Option<String>,
-    /// Unix file mode as integer (e.g. 384 for rw-------).
+    /// Unix file mode as integer (e.g. 384 for rw-------, which is also the
+    /// mode of a file that gives none). The content of a file that only its
+    /// owner may read is a secret: audit events and logs redact it in the
+    /// address of a request. Give a file that is no secret a mode by which
+    /// others may read it, such as 420 (rw-r--r--).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<u32>,
     /// Who owns the delivered file. Absent means `workload`.

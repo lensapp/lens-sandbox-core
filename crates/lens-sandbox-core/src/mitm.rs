@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
+use crate::audited_request::AuditedRequest;
 use crate::ca::EphemeralCa;
 use crate::decision::grants_an_upgrade;
 use crate::http_body::{BodyFraming, determine_body_framing};
@@ -78,6 +79,8 @@ struct RequestMeta {
     /// gone: a frame is refused long after the request that opened the socket.
     method: String,
     path: String,
+    /// The same request as a record keeps it.
+    shown: AuditedRequest,
     /// Where an `llm` route sent this request, when one claimed it. It decides
     /// the host that is dialled and the shape the answer comes back in.
     redirect: Option<Box<crate::llm::Redirect>>,
@@ -211,17 +214,17 @@ impl LlmDestination {
 /// success record is free to keep naming the sandbox's own destination — it says
 /// where the request went in its metadata, and nobody decides anything from it.
 fn gate_action(
-    method: &str,
+    request: &AuditedRequest,
     target_host: &str,
-    path: &str,
     destination: Option<&LlmDestination>,
 ) -> String {
+    let method = request.method();
     match destination {
         Some(destination) => format!(
             "{method} {}{}",
             destination.authority, destination.redirect.path
         ),
-        None => format!("{method} {target_host}{path}"),
+        None => format!("{method} {target_host}{}", request.path()),
     }
 }
 
@@ -237,7 +240,7 @@ async fn hold_token_request<C>(
 where
     C: AsyncWrite + Unpin,
 {
-    let action = gate_action(facts.method, facts.target_host, facts.path, None);
+    let action = gate_action(facts.shown, facts.target_host, None);
     let decision =
         crate::gate::credential_gate_or_deny(facts.ctx.state, credential_id, &action).await;
     if !decision.is_allow() {
@@ -393,7 +396,10 @@ where
                                 ctx.state,
                                 &target,
                                 &reason,
-                                Some(&crate::blocked::SeenRequest::new(&meta.method, &meta.path)),
+                                Some(&crate::blocked::SeenRequest::new(
+                                    meta.shown.method(),
+                                    meta.shown.path(),
+                                )),
                                 ctx.actor,
                             );
                         } else {
@@ -438,8 +444,8 @@ async fn answer_failed_dial<C>(
 {
     tracing::warn!(
         target = %ctx.match_host,
-        method = %meta.method,
-        path = %meta.path,
+        method = %meta.shown.method(),
+        path = %meta.shown.path(),
         error = %error,
         "MITM upstream dial failed"
     );
@@ -509,10 +515,11 @@ fn audit_frame_denial(
     let Some(reason) = denial else {
         return;
     };
+    let reason = ctx.state.known_values.read().unwrap().redact(&reason);
     tracing::info!(
         target_host = %target_host,
-        method = %meta.method,
-        path = %meta.path,
+        method = %meta.shown.method(),
+        path = %meta.shown.path(),
         reason,
         "GraphQL WebSocket message denied by policy rules"
     );
@@ -520,10 +527,10 @@ fn audit_frame_denial(
         let event = serde_json::json!({
             "type": "audit_event",
             "source": "sandbox-proxy",
-            "action": format!("{} {}{}", meta.method, target_host, meta.path),
-            "method": meta.method,
+            "action": format!("{} {target_host}{}", meta.shown.method(), meta.shown.path()),
+            "method": meta.shown.method(),
             "host": target_host,
-            "path": meta.path,
+            "path": meta.shown.path(),
             "result": "failure",
             "status_code": 403,
             "metadata": {
@@ -647,8 +654,8 @@ where
     drop(tls_upstream);
     meta.audit.resent_after_renewal();
     tracing::info!(
-        method = %meta.method,
-        path = %meta.path,
+        method = %meta.shown.method(),
+        path = %meta.shown.path(),
         "origin refused a credential renewed in flight — sending the request once more"
     );
     let mut tls_upstream = dial().await?;
@@ -1129,7 +1136,10 @@ struct RequestFacts<'a, 'c> {
     ctx: &'a MitmContext<'c>,
     target_host: &'a str,
     method: &'a str,
+    /// The path the rules judge. A log line or an event names the request from
+    /// `shown`, never from this.
     path: &'a str,
+    shown: &'a AuditedRequest,
     /// The whole request head, CRLF-joined. Read by the steps that have to
     /// answer the client themselves rather than forward what it sent.
     head: &'a str,
@@ -1217,8 +1227,8 @@ impl RequestFacts<'_, '_> {
         let code = block.code();
         tracing::info!(
             target_host = %self.target_host,
-            method = %self.method,
-            path = %self.path,
+            method = %self.shown.method(),
+            path = %self.shown.path(),
             credential_id = ?credential,
             reason = code,
             "request carries a placeholder it may not carry here"
@@ -1236,10 +1246,10 @@ impl RequestFacts<'_, '_> {
             let event = serde_json::json!({
                 "type": "audit_event",
                 "source": "sandbox-proxy",
-                "action": format!("{} {}{}", self.method, self.target_host, self.path),
-                "method": self.method,
+                "action": format!("{} {}{}", self.shown.method(), self.target_host, self.shown.path()),
+                "method": self.shown.method(),
                 "host": self.target_host,
-                "path": self.path,
+                "path": self.shown.path(),
                 "result": "failure",
                 "status_code": 403,
                 "metadata": metadata,
@@ -1312,11 +1322,19 @@ impl RequestFacts<'_, '_> {
 
     /// Record a refusal whose audit `metadata` names its reason, marked with
     /// `flag`.
-    fn record(&self, flag: &'static str, metadata: serde_json::Value, status: u16) {
+    fn record(&self, flag: &'static str, mut metadata: serde_json::Value, status: u16) {
+        if let Some(texts) = metadata.as_object_mut() {
+            self.ctx
+                .state
+                .known_values
+                .read()
+                .unwrap()
+                .redact_metadata(texts);
+        }
         tracing::info!(
             target_host = %self.target_host,
-            method = %self.method,
-            path = %self.path,
+            method = %self.shown.method(),
+            path = %self.shown.path(),
             reason = metadata["reason"].as_str().unwrap_or_default(),
             status,
             "HTTP request refused"
@@ -1333,10 +1351,10 @@ impl RequestFacts<'_, '_> {
             let event = serde_json::json!({
                 "type": "audit_event",
                 "source": "sandbox-proxy",
-                "action": format!("{} {}{}", self.method, self.target_host, self.path),
-                "method": self.method,
+                "action": format!("{} {}{}", self.shown.method(), self.target_host, self.shown.path()),
+                "method": self.shown.method(),
                 "host": self.target_host,
-                "path": self.path,
+                "path": self.shown.path(),
                 "result": "failure",
                 "status_code": status,
                 "metadata": fields,
@@ -1359,7 +1377,7 @@ impl RequestFacts<'_, '_> {
     {
         tracing::info!(
             target_host = %self.target_host,
-            path = %self.path,
+            path = %self.shown.path(),
             status,
             "OAuth token request answered by the proxy"
         );
@@ -1367,10 +1385,10 @@ impl RequestFacts<'_, '_> {
             let event = serde_json::json!({
                 "type": "audit_event",
                 "source": "sandbox-proxy",
-                "action": format!("{} {}{}", self.method, self.target_host, self.path),
-                "method": self.method,
+                "action": format!("{} {}{}", self.shown.method(), self.target_host, self.shown.path()),
+                "method": self.shown.method(),
                 "host": self.target_host,
-                "path": self.path,
+                "path": self.shown.path(),
                 "result": if status == 200 { "success" } else { "failure" },
                 "status_code": status,
                 "metadata": {
@@ -1588,12 +1606,19 @@ where
     let raw_no_query = raw_path.split('?').next().unwrap_or(raw_path);
     let normalized = crate::routing::normalize_path(raw_no_query);
     let path = normalized.as_str();
+    let shown =
+        ctx.state
+            .known_values
+            .read()
+            .unwrap()
+            .audited_normalized(target_host, method, raw_path);
 
     let facts = RequestFacts {
         ctx,
         target_host,
         method,
         path,
+        shown: &shown,
         head: &header_str,
         is_tunnel,
     };
@@ -1805,7 +1830,7 @@ where
     let matches = scan_for_unarmed_placeholders(ctx.state, &scan_target);
     if !matches.is_empty() {
         let state = ctx.state;
-        let action = gate_action(method, target_host, path, destination.as_ref());
+        let action = gate_action(&shown, target_host, destination.as_ref());
 
         let mut deny_record: Option<(String, &'static str)> = None;
         for m in &matches {
@@ -1844,8 +1869,8 @@ where
         if let Some((credential_id, reason)) = deny_record {
             tracing::info!(
                 target_host = %target_host,
-                method = %method,
-                path = %path,
+                method = %shown.method(),
+                path = %shown.path(),
                 credential_id = %credential_id,
                 reason,
                 "credential gate denied — failing held request closed"
@@ -1870,9 +1895,9 @@ where
                     "type": "audit_event",
                     "source": "sandbox-proxy",
                     "action": action,
-                    "method": method,
+                    "method": shown.method(),
                     "host": target_host,
-                    "path": path,
+                    "path": shown.path(),
                     "result": "failure",
                     "status_code": 403,
                     "metadata": metadata,
@@ -2109,6 +2134,11 @@ where
         }
         if let Some(object) = metadata.as_object_mut() {
             call.record(object);
+            ctx.state
+                .known_values
+                .read()
+                .unwrap()
+                .redact_metadata(object);
         }
         // A redirected request never reaches the host the action names, so the
         // record has to say where it went instead.
@@ -2122,10 +2152,10 @@ where
         let event = serde_json::json!({
             "type": "audit_event",
             "source": "sandbox-proxy",
-            "action": format!("{method} {target_host}{path}"),
-            "method": method,
+            "action": format!("{} {target_host}{}", shown.method(), shown.path()),
+            "method": shown.method(),
             "host": target_host,
-            "path": path,
+            "path": shown.path(),
             "result": "success",
             "metadata": metadata,
         });
@@ -2160,6 +2190,7 @@ where
             graphql_frames,
             method: (*method).to_string(),
             path: path.to_string(),
+            shown,
             redirect: destination.map(|destination| destination.redirect),
             audit,
             resend,
@@ -2597,6 +2628,10 @@ mod tests {
         state
     }
 
+    fn audited(method: &str, path: &str) -> AuditedRequest {
+        crate::audited_request::KnownValues::default().audited("test.example.com", method, path)
+    }
+
     /// A redirect to `host:port`, built the way `apply_llm_route` builds one so
     /// a test can never assert a string production does not produce.
     fn llm_destination(host: &str, port: u16, path: &str) -> LlmDestination {
@@ -2631,9 +2666,8 @@ mod tests {
         let redirected = llm_destination("vllm.internal", 443, "/v1/chat/completions");
         assert_eq!(
             gate_action(
-                "POST",
+                &audited("POST", "/v1/messages"),
                 "api.anthropic.com",
-                "/v1/messages",
                 Some(&redirected)
             ),
             "POST vllm.internal:443/v1/chat/completions"
@@ -2643,7 +2677,7 @@ mod tests {
     #[test]
     fn an_unredirected_gate_names_where_the_sandbox_asked() {
         assert_eq!(
-            gate_action("GET", "api.github.com", "/issues", None),
+            gate_action(&audited("GET", "/issues"), "api.github.com", None),
             "GET api.github.com/issues"
         );
     }
@@ -3142,6 +3176,10 @@ mod tests {
     /// Re-signing a request for a host whose credential is a signing key.
     #[path = "signing_tests.rs"]
     mod signing;
+
+    /// What the audit keeps of an intercepted request's address.
+    #[path = "audited_path_tests.rs"]
+    mod audited_path;
 
     /// Filling a placeholder in the `Authorization` header, and leaving every other request alone.
     #[path = "authorization_fill_tests.rs"]
@@ -4590,7 +4628,7 @@ mod tests {
         let denied = denied.unwrap();
         assert_eq!(denied["method"], "GET");
         assert_eq!(denied["host"], "test.example.com");
-        assert_eq!(denied["path"], "/bot/__lens_cred:tg__/sendMessage");
+        assert_eq!(denied["path"], "/bot/REDACTED/sendMessage");
     }
 
     #[test]
@@ -5617,6 +5655,7 @@ mod tests {
             graphql_frames,
             method: "GET".to_string(),
             path: "/graphql".to_string(),
+            shown: audited("GET", "/graphql"),
             redirect: None,
             audit: crate::upstream_answer::PendingAudit::none(),
             resend: None,
@@ -5636,6 +5675,7 @@ mod tests {
             graphql_frames: vec![],
             method: "GET".to_string(),
             path: "/".to_string(),
+            shown: audited("GET", "/"),
             redirect: None,
             audit: crate::upstream_answer::PendingAudit::none(),
             resend: None,

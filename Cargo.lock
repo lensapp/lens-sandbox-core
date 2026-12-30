@@ -1359,6 +1359,7 @@ dependencies = [
  "hickory-resolver",
  "ipnet",
  "libc",
+ "memchr",
  "nfq",
  "nix 0.30.1",
  "rand 0.9.4",

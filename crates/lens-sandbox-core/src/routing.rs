@@ -1091,7 +1091,7 @@ const MAX_SEPARATOR_DECODE_PASSES: usize = 8;
 /// `%c0%af` / `%e0%80%af` → `/`) are deliberately NOT decoded here — the
 /// realistic origins reachable through this proxy (modern HTTPS APIs) reject
 /// overlong UTF-8, so closing them is left to the origin's own hardening.
-fn decode_path_separators(path: &str) -> String {
+pub(crate) fn decode_path_separators(path: &str) -> String {
     let mut current = path.replace('\\', "/");
     for _ in 0..MAX_SEPARATOR_DECODE_PASSES {
         let decoded = decode_separators_once(&current);

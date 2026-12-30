@@ -18,6 +18,8 @@ pub mod activity;
 #[cfg(feature = "proxy")]
 pub(crate) mod audit_dedup;
 #[cfg(feature = "proxy")]
+pub(crate) mod audited_request;
+#[cfg(feature = "proxy")]
 pub mod aws_sigv4;
 #[cfg(feature = "proxy")]
 pub(crate) mod blocked;

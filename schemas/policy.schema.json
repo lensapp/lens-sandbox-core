@@ -1080,7 +1080,7 @@
           ]
         },
         "mode": {
-          "description": "Unix file mode as integer (e.g. 384 for rw-------).",
+          "description": "Unix file mode as integer (e.g. 384 for rw-------, which is also the\nmode of a file that gives none). The content of a file that only its\nowner may read is a secret: audit events and logs redact it in the\naddress of a request. Give a file that is no secret a mode by which\nothers may read it, such as 420 (rw-r--r--).",
           "type": [
             "integer",
             "null"

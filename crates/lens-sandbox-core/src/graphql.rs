@@ -157,7 +157,8 @@ pub fn classify_request(
 }
 
 /// Classify a GraphQL GET, whose document and controls live in query
-/// parameters.
+/// parameters. No reason it gives quotes them: no record keeps the query of an
+/// address.
 fn classify_get(raw_target: &str) -> Result<Vec<OperationInfo>, String> {
     let params = parse_query_params(raw_target)?;
     let query = unique_param(&params, "query")?;
@@ -165,7 +166,7 @@ fn classify_get(raw_target: &str) -> Result<Vec<OperationInfo>, String> {
     let extensions = match unique_param(&params, "extensions")? {
         Some(raw) => Some(
             crate::http_body::parse_json_strict(raw.as_bytes())
-                .map_err(|err| format!("GraphQL extensions parameter is not valid JSON: {err}"))?,
+                .map_err(|_| "GraphQL extensions parameter is not valid JSON".to_string())?,
         ),
         None => None,
     };
@@ -175,19 +176,28 @@ fn classify_get(raw_target: &str) -> Result<Vec<OperationInfo>, String> {
     let variables = match unique_param(&params, "variables")? {
         Some(raw) => Some(
             crate::http_body::parse_json_strict(raw.as_bytes())
-                .map_err(|err| format!("GraphQL variables parameter is not valid JSON: {err}"))?,
+                .map_err(|_| "GraphQL variables parameter is not valid JSON".to_string())?,
         ),
         None => None,
     };
     let persisted_id = unique_persisted_query_id(&params)?;
 
-    Ok(vec![classify_envelope(
-        query.as_deref(),
-        operation_name.as_deref(),
-        extensions.as_ref(),
-        variables.as_ref(),
-        persisted_id,
-    )?])
+    Ok(vec![
+        classify_envelope(
+            query.as_deref(),
+            operation_name.as_deref(),
+            extensions.as_ref(),
+            variables.as_ref(),
+            persisted_id,
+        )
+        .map_err(|reason| match &query {
+            // Without a document there is nothing it could quote.
+            None => reason,
+            Some(_) => {
+                "the GraphQL operation in the query of the address cannot be read".to_string()
+            }
+        })?,
+    ])
 }
 
 /// Classify a GraphQL POST, whose envelope is a JSON object, or an array of
@@ -806,6 +816,12 @@ fn document_root_fields(document: &str) -> Option<Vec<String>> {
 ///
 /// The two halves always belong together: a caller that read the body and did
 /// not judge it would have paid for the inspection and decided nothing.
+///
+/// A `GET` carries its operation in the query of its address, which no record
+/// keeps. The one exception is the reason it is refused for: it names the type
+/// and the root fields of the operation, because a person needs them to fix a
+/// rule. A secret written as a field name is recorded with them, unless it is a
+/// known value. The operation name, aliases, arguments and variables stay out.
 pub fn check_request(
     method: &str,
     raw_target: &str,
@@ -813,7 +829,19 @@ pub fn check_request(
     matchers: &[&GraphqlMatcher],
 ) -> Result<(), String> {
     let info = classify_request(method, raw_target, body)?;
-    check_operations(&info, matchers)
+    if !method.eq_ignore_ascii_case("GET") {
+        return check_operations(&info, matchers);
+    }
+    match refused_operation(&info, matchers) {
+        None => Ok(()),
+        Some(operation) if operation.is_opaque() => {
+            Err("no rule permits the GraphQL operation in the query of the address".to_string())
+        }
+        Some(operation) => Err(format!(
+            "no rule permits {} (operation name and arguments left out)",
+            describe_by_schema(operation)
+        )),
+    }
 }
 
 /// Read one operation out of a JSON envelope and judge it against the rules
@@ -841,23 +869,31 @@ pub(crate) fn check_envelope(
 /// Returns `Err` with a reason fit for an audit record. The caller denies on
 /// `Err`.
 pub fn check_operations(info: &RequestInfo, matchers: &[&GraphqlMatcher]) -> Result<(), String> {
-    for operation in &info.operations {
-        // A request that shows only a persisted-query identifier describes
-        // nothing that a rule could read, so no rule can cover it.
-        if operation.is_opaque() {
+    match refused_operation(info, matchers) {
+        None => Ok(()),
+        Some(operation) if operation.is_opaque() => {
             let key = operation.persisted_key.as_deref().unwrap_or("unknown");
-            return Err(format!(
+            Err(format!(
                 "GraphQL persisted query {key} carries no document, so its operation cannot be read"
-            ));
+            ))
         }
-        if !matchers
-            .iter()
-            .any(|matcher| covers_operation(matcher, operation))
-        {
-            return Err(format!("no rule permits {}", describe(operation)));
-        }
+        Some(operation) => Err(format!("no rule permits {}", describe(operation))),
     }
-    Ok(())
+}
+
+/// The first operation that no rule covers. A request that shows only a
+/// persisted-query identifier describes nothing that a rule could read, so no
+/// rule can cover it.
+fn refused_operation<'a>(
+    info: &'a RequestInfo,
+    matchers: &[&GraphqlMatcher],
+) -> Option<&'a OperationInfo> {
+    info.operations.iter().find(|operation| {
+        operation.is_opaque()
+            || !matchers
+                .iter()
+                .any(|matcher| covers_operation(matcher, operation))
+    })
 }
 
 /// Whether one matcher covers one operation whole.
@@ -974,6 +1010,30 @@ fn describe(operation: &OperationInfo) -> String {
             "GraphQL {kind} {name} selecting {}",
             describe_selection(&operation.root_fields)
         )
+    }
+}
+
+/// Describe an operation by its type and the names of its root fields alone. A
+/// long selection is cut between two names, so that no part of a known value is
+/// left where it cannot be told any more.
+fn describe_by_schema(operation: &OperationInfo) -> String {
+    let kind = operation
+        .operation_type
+        .map_or_else(|| "operation".to_string(), |kind| kind.to_string());
+    let mut selection = String::new();
+    for field in &operation.fields {
+        if !selection.is_empty() {
+            selection.push_str(", ");
+        }
+        if selection.len() + field.len() > MAX_DESCRIBED_SELECTION {
+            selection.push('…');
+            break;
+        }
+        selection.push_str(field);
+    }
+    match selection.is_empty() {
+        true => format!("GraphQL {kind}"),
+        false => format!("GraphQL {kind} selecting {selection}"),
     }
 }
 
@@ -2042,6 +2102,63 @@ mod tests {
         assert!(
             err.contains(r#"repeats the "variables" parameter"#),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn a_get_is_refused_for_a_reason_that_quotes_nothing_of_its_query() {
+        let rule = argument_rule("/owner", "acme");
+        for query in [
+            "query=%7Brepository(owner:%22some-secret%22)%7Bid%7D%7D",
+            "query=%7Brepository%7Bid%7D%7D&operationName=some-secret",
+            "query=some-secret",
+            "query=query%20a(some-secret",
+            "query=%7Bid%7D&variables=some-secret",
+            "query=%7Bid%7D&extensions=%7B%22some-secret%22:1,%22some-secret%22:1%7D",
+            "id=some-secret",
+        ] {
+            let refused =
+                check_request("GET", &format!("/graphql?{query}"), b"", &[&rule]).expect_err(query);
+            assert!(!refused.contains("some-secret"), "{query}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_get_no_rule_permits_is_refused_by_its_type_and_root_fields_only() {
+        let rule = argument_rule("/owner", "acme");
+        for (query, described) in [
+            (
+                "query=query%20some_secret%7Bviewer%7Bid%7D%20some_secret:repository(owner:%22some_secret%22)%7Bid%7D%7D",
+                "GraphQL query selecting repository, viewer",
+            ),
+            (
+                "query=mutation(%24some_secret:String!)%7BdeleteRepo(id:%24some_secret)%7D&variables=%7B%22some_secret%22:%22some_secret%22%7D",
+                "GraphQL mutation selecting deleteRepo",
+            ),
+        ] {
+            assert_eq!(
+                check_request("GET", &format!("/graphql?{query}"), b"", &[&rule]),
+                Err(format!(
+                    "no rule permits {described} (operation name and arguments left out)"
+                ))
+            );
+        }
+    }
+
+    #[test]
+    fn the_root_fields_of_a_refused_get_are_cut_between_two_names() {
+        let rule = argument_rule("/owner", "acme");
+        let [a, b, c] = ["a", "b", "c"].map(|letter| letter.repeat(100));
+        assert_eq!(
+            check_request(
+                "GET",
+                &format!("/graphql?query=%7B{a}%20{b}%20{c}%7D"),
+                b"",
+                &[&rule]
+            ),
+            Err(format!(
+                "no rule permits GraphQL query selecting {a}, {b}, … (operation name and arguments left out)"
+            ))
         );
     }
 

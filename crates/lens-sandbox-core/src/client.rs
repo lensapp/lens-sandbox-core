@@ -1259,6 +1259,17 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
         };
     };
 
+    // Known before any of them is used, so no event is written without them.
+    {
+        let mut known = state.known_values.write().unwrap();
+        if let Some(credentials) = &msg.credentials {
+            known.set_credentials(credentials);
+        }
+        if let Some(files) = &msg.files {
+            known.set_files(files);
+        }
+    }
+
     // Update upstream
     if let Some(url) = msg.proxy_upstream {
         match crate::proxy::parse_upstream_url(&url) {

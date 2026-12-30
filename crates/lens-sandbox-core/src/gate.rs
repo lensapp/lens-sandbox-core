@@ -80,7 +80,8 @@ impl<V: Copy> Default for PendingTable<V> {
     }
 }
 
-/// Generic subscribe-or-open against a `PendingTable<V>`. The caller
+/// Generic subscribe-or-open against a `PendingTable<V>`. `shown` stands for
+/// `key` in the log, since a key may hold an address with its query. The caller
 /// supplies `emit`, which serializes and sends the wakeup frame on the
 /// audit channel while the table mutex is held — a stale send (channel
 /// down, sender absent) leaves no orphan entry in the table.
@@ -91,6 +92,7 @@ impl<V: Copy> Default for PendingTable<V> {
 fn subscribe_or_open<V: Copy>(
     table: &std::sync::Mutex<PendingTable<V>>,
     key: &str,
+    shown: &str,
     log_tag: &'static str,
     emit: impl FnOnce(&str) -> bool,
 ) -> Option<(watch::Receiver<Option<V>>, String, bool)> {
@@ -100,7 +102,7 @@ fn subscribe_or_open<V: Copy>(
     }
     if table.by_key.len() >= MAX_PENDING_ENTRIES {
         tracing::warn!(
-            key,
+            key = shown,
             cap = MAX_PENDING_ENTRIES,
             "{log_tag}: pending table at cap; failing closed",
         );
@@ -191,8 +193,22 @@ pub async fn gate_or_deny(
     reason: &str,
     treatment: Treatment,
 ) -> Decision {
-    let key = format!("{treatment:?}|{action}");
-    let (rx, id, emitted) = match subscribe_or_open(&state.pending, &key, "gate", |id| {
+    gate_request_or_deny(state, host, action, action, reason, treatment).await
+}
+
+/// [`gate_or_deny`] for a request whose `action` leaves out a part of its
+/// address: `request` is all of it, and tells it from another with the same
+/// `action`. It is neither shown nor logged.
+pub(crate) async fn gate_request_or_deny(
+    state: &ProxyState,
+    host: &str,
+    request: &str,
+    action: &str,
+    reason: &str,
+    treatment: Treatment,
+) -> Decision {
+    let key = format!("{treatment:?}|{request}");
+    let (rx, id, emitted) = match subscribe_or_open(&state.pending, &key, action, "gate", |id| {
         emit_pending_frame(
             state,
             "gate",
@@ -297,6 +313,7 @@ pub async fn credential_gate_or_deny(
 ) -> CredentialDecisionKind {
     let (rx, id, emitted) = match subscribe_or_open(
         &state.credential_pending,
+        credential_id,
         credential_id,
         "credential_gate",
         |id| {
