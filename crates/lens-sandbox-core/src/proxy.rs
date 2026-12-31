@@ -2545,6 +2545,23 @@ async fn handle_https_forward(
         }
     };
 
+    // The MITM judges the head restated below, which has lost some of its lines.
+    if crate::decision::ambiguous_target(&header_str).is_some() {
+        let block = crate::blocked::BlockReason::AmbiguousTarget;
+        let (method, _) = request_target(&header_str);
+        let seen = crate::blocked::SeenRequest::new(method, &path);
+        emit_refused_https(state, target_host, &block, Some(&seen), actor);
+        client
+            .write_all(&refusal_for_head(
+                state.block_label(),
+                block,
+                target_host,
+                &header_str,
+            ))
+            .await?;
+        return Ok(());
+    }
+
     let hostname = extract_hostname(target_host);
     let port = extract_port(target_host, 443);
     // After the gate, for the reason `handle_connect` gives.
@@ -11423,19 +11440,29 @@ pub(crate) mod tests {
         rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
             .ok();
-        for scheme in ["http", "https"] {
-            let (state, _rx) = test_state();
+        for (scheme, name) in [
+            ("http", "X"),
+            ("https", "X"),
+            ("http", "Proxy-Note"),
+            ("https", "Proxy-Note"),
+        ] {
+            let (state, mut rx) = test_state();
             install_catch_all_allow(&state);
             let request = format!(
                 "GET {scheme}://10.0.0.5/public HTTP/1.1\r\nHost: 10.0.0.5\r\n\
-                 X: a\n\nDELETE /admin HTTP/1.1\nHost: 10.0.0.5\nY: b\r\n\r\n"
+                 {name}: a\n\nDELETE /admin HTTP/1.1\nHost: 10.0.0.5\nY: b\r\n\r\n"
             );
             let response = proxy_door_answer(&state, request.as_bytes()).await;
-            assert!(response.starts_with("HTTP/1.1 403"), "{scheme}: {response}");
+            assert!(
+                response.starts_with("HTTP/1.1 403"),
+                "{scheme} {name}: {response}"
+            );
             assert!(
                 response.contains("(reason: ambiguous-target)"),
-                "{scheme}: {response}"
+                "{scheme} {name}: {response}"
             );
+            let event: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(event["metadata"]["reason"], "ambiguous-target", "{event}");
         }
     }
 
