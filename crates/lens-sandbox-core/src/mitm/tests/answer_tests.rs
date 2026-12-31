@@ -174,7 +174,10 @@ async fn run_under(
     write_request_head_and_body(&mut tls_upstream, &head, &meta)
         .await
         .unwrap();
-    let _ = forward_renewing(tls_client, tls_upstream, &meta, &state, dial).await;
+    let _ = forward_renewing(tls_client, tls_upstream, &meta, &state, async |_| {
+        dial().await
+    })
+    .await;
     drop(meta);
 
     let client = client.await.unwrap();
