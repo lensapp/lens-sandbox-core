@@ -16,6 +16,7 @@ fn real_keys() -> AwsSigv4Config {
         access_key_id: "ASIAREALEXAMPLE".to_string(),
         secret_access_key: "real-secret-example".to_string(),
         session_token: "real-session-token".to_string(),
+        credential_id: "some-credential".into(),
     }
 }
 
@@ -66,6 +67,7 @@ fn placeholder_signed(request_line: &str) -> Vec<u8> {
         access_key_id: PLACEHOLDER.to_string(),
         secret_access_key: "placeholder-secret".to_string(),
         session_token: "placeholder-session-token".to_string(),
+        credential_id: "some-credential".into(),
     };
     let signed = resign_request(
         &ResignRequest {

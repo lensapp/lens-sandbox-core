@@ -16,6 +16,7 @@ fn real_config() -> AwsSigv4Config {
         access_key_id: "ASIAREALEXAMPLE".to_string(),
         secret_access_key: "real-secret-example".to_string(),
         session_token: "real-session-token".to_string(),
+        credential_id: "some-credential".into(),
     }
 }
 
@@ -24,6 +25,7 @@ fn fake_config() -> AwsSigv4Config {
         access_key_id: PLACEHOLDER.to_string(),
         secret_access_key: "placeholder-secret".to_string(),
         session_token: "placeholder-session-token".to_string(),
+        credential_id: "some-credential".into(),
     }
 }
 
@@ -308,6 +310,10 @@ async fn the_credential_gate_does_not_ask_about_the_placeholder_the_signer_repla
     assert_eq!(audits.len(), 1, "{audits:?}");
     assert_eq!(audits[0]["result"], "success");
     assert_eq!(audits[0]["metadata"]["aws_resign"], true);
+    assert_eq!(
+        audits[0]["metadata"]["credential_ids"],
+        serde_json::json!(["some-credential"])
+    );
     assert_eq!(audits[0]["metadata"]["service"], "s3");
 }
 
@@ -342,6 +348,7 @@ async fn a_request_held_at_the_credential_gate_is_signed_with_the_keys_policy_se
             host_state.credential_injections.write().unwrap().insert(
                 TEST_HOSTNAME.to_string(),
                 vec![CredentialInjection {
+                    credential_id: "some-credential".into(),
                     placeholder: None,
                     header: "X-Api-Key".to_string(),
                     value: "real-api-key".to_string(),

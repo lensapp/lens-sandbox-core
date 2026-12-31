@@ -670,7 +670,7 @@ fn answered_access_tokens(
 /// kinds easier.
 struct CredentialApply<'a> {
     injection_map: &'a mut HashMap<String, Vec<crate::proxy::CredentialInjection>>,
-    uri_placeholder_map: &'a mut HashMap<String, Vec<(String, String)>>,
+    uri_placeholder_map: &'a mut HashMap<String, Vec<crate::proxy::UriPlaceholder>>,
     token_answer_map: &'a mut HashMap<String, Vec<crate::token_answer::TokenAnswer>>,
     aws_config_map: &'a mut HashMap<String, crate::aws_sigv4::AwsSigv4Config>,
     aws_domains: &'a mut Vec<String>,
@@ -715,6 +715,7 @@ fn apply_injection(
                 .entry(domain.to_lowercase())
                 .or_default()
                 .push(crate::proxy::CredentialInjection {
+                    credential_id: cred_id.to_string(),
                     placeholder: cred_placeholder.map(str::to_string),
                     header: header.clone(),
                     value: value.clone(),
@@ -741,11 +742,13 @@ fn apply_injection(
                 );
                 return;
             }
-            state
-                .uri_placeholder_map
-                .entry(domain)
-                .or_default()
-                .push((placeholder.to_string(), value.clone()));
+            state.uri_placeholder_map.entry(domain).or_default().push(
+                crate::proxy::UriPlaceholder {
+                    credential_id: cred_id.to_string(),
+                    placeholder: placeholder.to_string(),
+                    value: value.clone(),
+                },
+            );
         }
         crate::policy_schema::CredentialInjection::OauthTokenAnswer {
             domain,
@@ -845,6 +848,7 @@ fn apply_injection(
                     access_key_id: access_key_id.clone(),
                     secret_access_key: secret_access_key.clone(),
                     session_token: session_token.clone(),
+                    credential_id: cred_id.to_string(),
                 },
             );
             if !state.aws_domains.contains(&domain) {
@@ -1432,7 +1436,8 @@ async fn judge_policy(raw_text: &str, proxy_state: &Option<Arc<ProxyState>>) -> 
     if let Some(credentials) = msg.credentials {
         let mut injection_map: HashMap<String, Vec<crate::proxy::CredentialInjection>> =
             HashMap::new();
-        let mut uri_placeholder_map: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut uri_placeholder_map: HashMap<String, Vec<crate::proxy::UriPlaceholder>> =
+            HashMap::new();
         let mut token_answer_map: HashMap<String, Vec<crate::token_answer::TokenAnswer>> =
             HashMap::new();
         let mut aws_config_map: HashMap<String, crate::aws_sigv4::AwsSigv4Config> = HashMap::new();
@@ -5082,8 +5087,8 @@ mod tests {
         let map = state.uri_placeholder_injections.read().unwrap();
         let entries = map.get("api.telegram.org").expect("expected domain entry");
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].0, "__lens_cred:telegram-bot-token__");
-        assert_eq!(entries[0].1, "123456:ABC-DEF");
+        assert_eq!(entries[0].placeholder, "__lens_cred:telegram-bot-token__");
+        assert_eq!(entries[0].value, "123456:ABC-DEF");
 
         // Should NOT appear in header credential injections
         let header_map = state.credential_injections.read().unwrap();

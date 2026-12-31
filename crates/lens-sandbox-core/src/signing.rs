@@ -148,6 +148,11 @@ impl PendingSignature {
         &self.auth.service
     }
 
+    /// The credential whose key signs the request.
+    pub(crate) fn credential_id(&self) -> &str {
+        &self.config.credential_id
+    }
+
     /// S3 accepts `UNSIGNED-PAYLOAD`; every other service needs the body hash.
     pub(crate) fn signs_the_body(&self) -> bool {
         !self.auth.service.eq_ignore_ascii_case("s3")
@@ -297,7 +302,7 @@ const SIGV4_INFRA_HEADER_NAMES: &[&str] = &[
     "x-amz-security-token",
 ];
 
-fn is_sigv4_infra_header(name: &str) -> bool {
+pub(crate) fn is_sigv4_infra_header(name: &str) -> bool {
     SIGV4_INFRA_HEADER_NAMES
         .iter()
         .any(|h| h.eq_ignore_ascii_case(name))

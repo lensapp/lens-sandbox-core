@@ -201,6 +201,8 @@ impl Default for NetworkPolicy {
 /// A single header injection for a credential bound to a domain.
 #[derive(Debug, Clone)]
 pub struct CredentialInjection {
+    /// The id of the credential whose value this is, as the policy names it.
+    pub credential_id: String,
     pub header: String,
     pub value: String,
     pub body: Option<crate::body_field::BodyField>,
@@ -209,6 +211,15 @@ pub struct CredentialInjection {
     pub rules: Vec<crate::policy_schema::HttpRequestMatch>,
     /// Only a header carrying this placeholder changes; none explicitly sets it unconditionally.
     pub placeholder: Option<String>,
+}
+
+/// The value a credential puts in the place of its placeholder in a request line.
+#[derive(Clone)]
+pub struct UriPlaceholder {
+    /// The id of the credential whose value this is, as the policy names it.
+    pub credential_id: String,
+    pub placeholder: String,
+    pub value: String,
 }
 
 /// Shared state for the proxy — upstream + routes can be updated at runtime.
@@ -232,7 +243,7 @@ pub struct ProxyState {
     /// Domain-scoped credential placeholder → real value mapping for URI rewriting.
     /// Keyed by domain (lowercase). Only domains with `uriPlaceholder` injections
     /// trigger MITM for URI rewriting (not globally).
-    pub uri_placeholder_injections: RwLock<HashMap<String, Vec<(String, String)>>>,
+    pub uri_placeholder_injections: RwLock<HashMap<String, Vec<UriPlaceholder>>>,
     /// OAuth token requests the proxy answers itself, keyed by the token
     /// endpoint's domain pattern (lowercase). See [`crate::token_answer`].
     pub token_answers: RwLock<HashMap<String, Vec<crate::token_answer::TokenAnswer>>>,
@@ -447,7 +458,7 @@ impl ProxyState {
 pub(crate) fn collect_uri_placeholders(
     state: &ProxyState,
     target_host: &str,
-) -> Vec<(String, String)> {
+) -> Vec<UriPlaceholder> {
     let map = state.uri_placeholder_injections.read().unwrap();
     let mut matched = Vec::new();
     for (pattern, pairs) in map.iter() {
@@ -1254,6 +1265,16 @@ pub(crate) struct DialRefusal {
 }
 
 impl DialRefusal {
+    /// What the record of a request it refused says of it.
+    pub(crate) fn metadata(&self) -> serde_json::Map<String, serde_json::Value> {
+        [
+            ("reason".to_string(), self.reason.into()),
+            ("destination".to_string(), self.destination.clone().into()),
+        ]
+        .into_iter()
+        .collect()
+    }
+
     /// What the client is told: the metadata floor says so, every other refusal is `policy-deny`.
     fn block_reason(&self) -> crate::blocked::BlockReason {
         if self.reason == INSTANCE_METADATA {
@@ -1715,6 +1736,10 @@ async fn handle_http_forward(
         return refusal.deny(&mut client, &detail).await;
     }
 
+    let credential_ids =
+        crate::mitm::credentials_sent(&relative_request, &injections, &uri_placeholders);
+    let sent = (&call, credential_ids);
+
     // A body that policy had to read is no longer on the socket to relay, so the
     // head must describe it and the bytes must be replayed with it.
     let modified_bytes: Vec<u8> = match &buffered_body {
@@ -1811,11 +1836,12 @@ async fn handle_http_forward(
                 "HTTP forward proxy DIRECT"
             );
 
-            // Send modified headers to upstream
+            // Audited before the write: one that fails halfway may have sent a
+            // credential.
+            emit_http_success(state, target_host, method, &path, sent, actor);
             upstream.write_all(&modified_bytes).await?;
 
             // Relay the rest bidirectionally (request body + response)
-            emit_http_success(state, target_host, method, &path, &call, actor);
             tokio::io::copy_bidirectional(&mut client, &mut upstream).await?;
         }
         Transport::Upstream => {
@@ -1867,10 +1893,10 @@ async fn handle_http_forward(
                 has_injections = !injections.is_empty(),
                 "HTTP forward proxy LENS"
             );
+            emit_http_success(state, target_host, method, &path, sent, actor);
             upstream_stream.write_all(&request).await?;
 
             // Relay the rest bidirectionally (request body + response)
-            emit_http_success(state, target_host, method, &path, &call, actor);
             tokio::io::copy_bidirectional(&mut client, &mut upstream_stream).await?;
         }
     }
@@ -2426,7 +2452,7 @@ fn needs_interception(
     target_host: &str,
     injections: &[CredentialInjection],
     http_rules: &[HttpRule],
-    uri_placeholders: &[(String, String)],
+    uri_placeholders: &[UriPlaceholder],
 ) -> bool {
     !injections.is_empty()
         || !http_rules.is_empty()
@@ -4302,6 +4328,15 @@ fn send_audit_event(state: &ProxyState, event: &serde_json::Value) {
     }
 }
 
+/// Sends `event`, the own record of a request that failed or was refused, on the
+/// current audit channel, a refusal as every other one is sent.
+pub(crate) fn send_own_record(state: &Arc<ProxyState>, event: serde_json::Value) {
+    match event["result"] == "failure" {
+        true => send_failure_event(state, event),
+        false => send_audit_event(state, &event),
+    }
+}
+
 /// Sends a refusal summary, or holds its count for the next audit channel when
 /// none takes it: the refusals it counts were sent no other way.
 fn send_summary(state: &ProxyState, tally: crate::audit_dedup::Tally) {
@@ -4473,17 +4508,19 @@ fn emit_http_audit(
     );
 }
 
-/// Record a plain `http://` request sent on, with the names of its call.
+/// Record a plain `http://` request sent on, with the names of its call and the
+/// credentials it carries.
 fn emit_http_success(
     state: &Arc<ProxyState>,
     target_host: &str,
     method: &str,
     path: &str,
-    call: &crate::calls::Call,
+    (call, credential_ids): (&crate::calls::Call, std::collections::BTreeSet<String>),
     actor: &crate::peer_process::ActorContext,
 ) {
     let mut metadata = serde_json::Map::new();
     call.record(&mut metadata);
+    crate::mitm::record_credentials(&mut metadata, credential_ids);
     emit_audit_action_with_metadata(
         state,
         "success",
@@ -5487,6 +5524,14 @@ pub(crate) mod tests {
                 std::io::ErrorKind::NetworkUnreachable,
                 "a unit test reaches no network",
             ))
+        }
+    }
+
+    pub(crate) fn uri_placeholder(placeholder: &str, value: &str) -> UriPlaceholder {
+        UriPlaceholder {
+            credential_id: "uri".into(),
+            placeholder: placeholder.into(),
+            value: value.into(),
         }
     }
 
@@ -7297,7 +7342,7 @@ pub(crate) mod tests {
             let mut map = state.uri_placeholder_injections.write().unwrap();
             map.insert(
                 "10.0.0.5".into(),
-                vec![("__lens_cred:tok__".into(), "real-token".into())],
+                vec![uri_placeholder("__lens_cred:tok__", "real-token")],
             );
         }
         let rule = |path: &str, tool: &str| crate::policy_schema::HttpRule {
@@ -7977,10 +8022,11 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn http_forward_injects_credentials_into_the_forward_request_it_sends_upstream() {
-        let (state, _rx) = test_state();
+        let (state, mut rx) = test_state();
         state.credential_injections.write().unwrap().insert(
             "10.0.0.5".to_string(),
             vec![CredentialInjection {
+                credential_id: "some-credential".into(),
                 placeholder: None,
                 header: "X-Api-Key".to_string(),
                 value: "some-key".to_string(),
@@ -8003,6 +8049,13 @@ pub(crate) mod tests {
             received[0].contains("\r\nX-Api-Key: some-key\r\n"),
             "got {received:?}"
         );
+        let event: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            event["metadata"]["credential_ids"],
+            serde_json::json!(["some-credential"]),
+            "{event}"
+        );
+        assert!(!event.to_string().contains("some-key"), "{event}");
     }
 
     #[tokio::test]
@@ -8619,7 +8672,7 @@ pub(crate) mod tests {
         state.policy.write().unwrap().default_verdict = Verdict::Allow;
         state.uri_placeholder_injections.write().unwrap().insert(
             "10.0.0.5".into(),
-            vec![("__lens_cred:tok__".into(), "x/../../admin".into())],
+            vec![uri_placeholder("__lens_cred:tok__", "x/../../admin")],
         );
 
         let status = plain_http_status(&state, "/bot/__lens_cred:tok__/send").await;
@@ -11003,6 +11056,7 @@ pub(crate) mod tests {
         state.credential_injections.write().unwrap().insert(
             "api.some-provider.example".to_string(),
             vec![CredentialInjection {
+                credential_id: "some-credential".into(),
                 placeholder: None,
                 header: "Authorization".to_string(),
                 value: "Bearer some-token".to_string(),
@@ -11056,6 +11110,7 @@ pub(crate) mod tests {
         state.credential_injections.write().unwrap().insert(
             "api.example.com".to_string(),
             vec![CredentialInjection {
+                credential_id: "some-credential".into(),
                 placeholder: None,
                 header: "Authorization".to_string(),
                 value: "Bearer xoxb-real".to_string(),
@@ -11176,13 +11231,13 @@ pub(crate) mod tests {
             let mut map = state.uri_placeholder_injections.write().unwrap();
             map.insert(
                 "api.telegram.org".into(),
-                vec![("__lens_cred:tg__".into(), "123:ABC".into())],
+                vec![uri_placeholder("__lens_cred:tg__", "123:ABC")],
             );
         }
         let result = collect_uri_placeholders(&state, "api.telegram.org:443");
         assert_eq!(result.len(), 1);
-        assert_eq!(result[0].0, "__lens_cred:tg__");
-        assert_eq!(result[0].1, "123:ABC");
+        assert_eq!(result[0].placeholder, "__lens_cred:tg__");
+        assert_eq!(result[0].value, "123:ABC");
     }
 
     #[test]
@@ -11192,13 +11247,14 @@ pub(crate) mod tests {
             let mut map = state.uri_placeholder_injections.write().unwrap();
             map.insert(
                 "api.telegram.org".into(),
-                vec![("__lens_cred:tg__".into(), "123:ABC".into())],
+                vec![uri_placeholder("__lens_cred:tg__", "123:ABC")],
             );
         }
         let result = collect_uri_placeholders(&state, "api.openai.com:443");
         assert!(
             result.is_empty(),
-            "non-matching domain should return empty: {result:?}"
+            "non-matching domain should return empty: {}",
+            result.len()
         );
     }
 

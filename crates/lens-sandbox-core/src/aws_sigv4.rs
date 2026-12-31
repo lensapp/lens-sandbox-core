@@ -27,6 +27,8 @@ pub struct AwsSigv4Config {
     pub access_key_id: String,
     pub secret_access_key: String,
     pub session_token: String,
+    /// The id of the credential whose key this is, as the policy names it.
+    pub credential_id: String,
 }
 
 /// Payload signing strategy.
@@ -221,6 +223,7 @@ mod tests {
             access_key_id: "AKIAIOSFODNN7EXAMPLE".to_string(),
             secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
             session_token: "FwoGZXIvYXdzSESSIONTOKEN".to_string(),
+            credential_id: "some-credential".into(),
         }
     }
 

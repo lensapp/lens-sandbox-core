@@ -807,6 +807,7 @@ async fn a_call_is_named_before_injection_so_its_name_never_holds_a_credential()
     state.credential_injections.write().unwrap().insert(
         HOST.to_string(),
         vec![CredentialInjection {
+            credential_id: "some-credential".into(),
             header: "X-Amz-Target".to_string(),
             value: "S.RealSecretValue".to_string(),
             body: None,

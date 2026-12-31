@@ -370,6 +370,7 @@ fn install_bearer(state: &ProxyState, value: &str) {
     state.credential_injections.write().unwrap().insert(
         "api.example.test".to_string(),
         vec![CredentialInjection {
+            credential_id: "some-credential".into(),
             placeholder: None,
             header: "Authorization".to_string(),
             value: format!("Bearer {value}"),
@@ -383,6 +384,15 @@ fn install_bearer(state: &ProxyState, value: &str) {
 /// credential was renewed, so that a second tunnel is asked for. The upstream
 /// answers that second `CONNECT` with `second_answer`, and closes.
 async fn resent_through(second_answer: &'static [u8]) -> (String, mpsc::UnboundedReceiver<String>) {
+    resent_as_the_host(second_answer, false).await
+}
+
+/// [`resent_through`], with the audit channel of the host connected again before
+/// the first answer when `reconnects`: the receiver is then the new one.
+async fn resent_as_the_host(
+    second_answer: &'static [u8],
+    reconnects: bool,
+) -> (String, mpsc::UnboundedReceiver<String>) {
     use rustls::pki_types::pem::PemObject;
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let origin_ca = crate::ca::EphemeralCa::new().unwrap();
@@ -395,7 +405,7 @@ async fn resent_through(second_answer: &'static [u8]) -> (String, mpsc::Unbounde
     );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let (state, rx) = intercepting_state(SandboxUpstream {
+    let (state, mut rx) = intercepting_state(SandboxUpstream {
         host: "127.0.0.1".to_string(),
         port,
         auth_header: None,
@@ -408,6 +418,8 @@ async fn resent_through(second_answer: &'static [u8]) -> (String, mpsc::Unbounde
     install_bearer(&state, "old-key");
 
     let renewed = state.clone();
+    let (again, reconnected) = mpsc::unbounded_channel();
+    let (connected, was_connected) = tokio::sync::oneshot::channel::<()>();
     let upstream = tokio::spawn(async move {
         let (mut first, _) = listener.accept().await.unwrap();
         read_until_double_crlf(&mut first).await.unwrap();
@@ -418,6 +430,11 @@ async fn resent_through(second_answer: &'static [u8]) -> (String, mpsc::Unbounde
         let mut tls = acceptor.accept(first).await.unwrap();
         read_until_double_crlf(&mut tls).await.unwrap();
         install_bearer(&renewed, "new-key");
+        if reconnects {
+            *renewed.audit_tx.lock().unwrap() = Some(again);
+        }
+        connected.send(()).unwrap();
+        tokio::task::yield_now().await;
         tls.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
             .await
             .unwrap();
@@ -426,7 +443,14 @@ async fn resent_through(second_answer: &'static [u8]) -> (String, mpsc::Unbounde
         read_until_double_crlf(&mut second).await.unwrap();
         second.write_all(second_answer).await.unwrap();
     });
-    let response = send(&state, Door::Connect).await;
+    let sending = send(&state, Door::Connect);
+    let reconnecting = async {
+        was_connected.await.unwrap();
+        if reconnects {
+            rx = reconnected;
+        }
+    };
+    let (response, ()) = tokio::join!(sending, reconnecting);
     upstream.await.unwrap();
     (response, rx)
 }
@@ -442,6 +466,29 @@ async fn a_refusal_of_the_tunnel_a_request_is_sent_again_in_is_audited_only_as_a
     let events = drain_audit_lines(&mut rx);
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["result"], "failure", "{events:?}");
+    assert_eq!(
+        events[0]["metadata"]["credential_ids"],
+        serde_json::json!(["some-credential"]),
+        "the first send carried it: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_request_that_cannot_be_sent_again_is_audited_on_the_channel_of_now() {
+    for (second_answer, result) in [
+        (UPSTREAM_POLICY_REFUSAL, "failure"),
+        (&b"HTTP/1.1 502 Bad Gateway\r\n\r\n"[..], "error"),
+    ] {
+        let (_, mut rx) = resent_as_the_host(second_answer, true).await;
+        let events = drain_audit_lines(&mut rx);
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["result"], result, "{events:?}");
+        assert_eq!(
+            events[0]["metadata"]["credential_ids"],
+            serde_json::json!(["some-credential"]),
+            "{events:?}"
+        );
+    }
 }
 
 #[tokio::test]
