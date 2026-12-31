@@ -470,7 +470,7 @@ async fn answer_failed_dial<C>(
 /// `reopen` is the tunnel target, when another tunnel to it can be opened to
 /// send the request again.
 async fn relay_through_tunnel<C>(
-    tls_client: C,
+    mut tls_client: C,
     upstream: crate::proxy::BoxedSandboxStream,
     target_host: &str,
     modified: &str,
@@ -482,7 +482,13 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let mut tls_upstream =
-        connect_upstream_tls(upstream, target_host, None, ctx.extra_ca_certs).await?;
+        match connect_upstream_tls(upstream, target_host, None, ctx.extra_ca_certs).await {
+            Ok(tls_upstream) => tls_upstream,
+            Err(e) => {
+                answer_failed_dial(&mut tls_client, meta, ctx, e.as_ref()).await;
+                return Err(e);
+            }
+        };
     write_request_head_and_body(&mut tls_upstream, modified, meta).await?;
     let denial = match reopen {
         Some(target) => {

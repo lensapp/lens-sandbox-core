@@ -2210,85 +2210,23 @@ async fn handle_connect(
                 get_or_init_ca(state)?;
             }
 
-            let upstream_opt = state.upstream.lock().await.clone();
-            let upstream = match upstream_opt {
-                Some(n) => n,
-                None => {
-                    client
-                        .write_all(b"HTTP/1.1 503 Service Unavailable\r\n\r\n")
-                        .await?;
-                    emit_audit(state, target_host, "error", 503, actor);
-                    return Err("Lens Sandbox upstream not configured yet".into());
+            let mut upstream_stream = match dial_upstream_tunnel(state, target_host, actor).await {
+                Ok(tunnel) => tunnel,
+                Err(e) if e.is::<crate::blocked::UpstreamBlocked>() => {
+                    return refuse_connect(
+                        client,
+                        target_host,
+                        crate::blocked::BlockReason::UpstreamPolicy,
+                        state,
+                        actor,
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    client.write_all(connect_failure_status(e.as_ref())).await?;
+                    return Err(e);
                 }
             };
-
-            let upstream_addr = format!("{}:{}", upstream.host, upstream.port);
-            let mut upstream_stream: BoxedSandboxStream =
-                match connect_sandbox_upstream(state, &upstream).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::warn!(
-                            target = %target_host,
-                            upstream = %upstream_addr,
-                            error = %e,
-                            "proxy upstream dial failed"
-                        );
-                        client
-                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-                            .await?;
-                        emit_audit(state, target_host, "error", 502, actor);
-                        return Err(format!(
-                            "connect to Lens Sandbox upstream {upstream_addr}: {e}"
-                        )
-                        .into());
-                    }
-                };
-
-            // Send CONNECT to Lens Sandbox upstream
-            let mut connect_req =
-                format!("CONNECT {target_host} HTTP/1.1\r\nHost: {target_host}\r\n");
-            if let Some(auth) = &upstream.auth_header {
-                connect_req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
-            }
-            connect_req.push_str("\r\n");
-
-            upstream_stream.write_all(connect_req.as_bytes()).await?;
-
-            // Read response from Lens Sandbox byte-by-byte (same reason — don't buffer past headers)
-            let (status, blocked) = match tokio::time::timeout(
-                HEADER_READ_TIMEOUT,
-                read_response_status_unbuffered(&mut upstream_stream),
-            )
-            .await
-            {
-                Ok(result) => result?,
-                Err(_) => {
-                    client
-                        .write_all(b"HTTP/1.1 504 Gateway Timeout\r\n\r\n")
-                        .await?;
-                    emit_audit(state, target_host, "error", 504, actor);
-                    return Err("upstream header read timeout".into());
-                }
-            };
-
-            if blocked {
-                drop(upstream_stream);
-                return refuse_connect(
-                    client,
-                    target_host,
-                    crate::blocked::BlockReason::UpstreamPolicy,
-                    state,
-                    actor,
-                )
-                .await;
-            }
-            if !status.starts_with("200") {
-                client
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-                    .await?;
-                emit_audit(state, target_host, "error", 502, actor);
-                return Err(format!("Lens Sandbox upstream returned: {status}").into());
-            }
 
             client
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -3398,12 +3336,7 @@ pub(crate) fn pin_dns_answers(
 
 /// Open an opaque CONNECT tunnel to `target` through the Lens Sandbox upstream
 /// and return the stream once the upstream answers `200`. On any failure a
-/// matching audit event is emitted and the error returned. Shared by the raw
-/// passthrough and transparent-TLS upstream paths, which then splice or MITM
-/// the returned stream.
-///
-/// The explicit-CONNECT path deliberately does NOT use this: it must write HTTP
-/// status lines back to its own client on failure, which this helper can't do.
+/// matching audit event is emitted and the error returned.
 pub(crate) async fn open_upstream_tunnel(
     state: &Arc<ProxyState>,
     target: &str,
@@ -3427,50 +3360,97 @@ pub(crate) async fn dial_upstream_tunnel(
     target: &str,
     actor: &crate::peer_process::ActorContext,
 ) -> Result<BoxedSandboxStream, Box<dyn std::error::Error + Send + Sync>> {
-    let upstream = match state.upstream.lock().await.clone() {
-        Some(n) => n,
-        None => {
-            emit_audit(state, target, "error", 503, actor);
-            return Err("Lens Sandbox upstream not configured yet".into());
-        }
-    };
-    let upstream_addr = format!("{}:{}", upstream.host, upstream.port);
-    let mut upstream_stream: BoxedSandboxStream = match connect_sandbox_upstream(state, &upstream)
-        .await
+    let tunnel = request_upstream_tunnel(state, target).await;
+    if let Err(e) = &tunnel
+        && let Some(failed) = e.downcast_ref::<TunnelFailed>()
     {
-        Ok(s) => s,
-        Err(e) => {
-            emit_audit(state, target, "error", 502, actor);
-            return Err(format!("connect to Lens Sandbox upstream {upstream_addr}: {e}").into());
+        tracing::warn!(target = %target, status = failed.status, error = %failed, "upstream tunnel failed");
+        audit_failed_dial(
+            state,
+            target,
+            DialAudit::Error(failed.status),
+            failed,
+            actor,
+        );
+    }
+    tunnel
+}
+
+/// An upstream tunnel that did not open, for any reason but a refusal by the
+/// upstream's policy, and the status it is audited with.
+#[derive(Debug)]
+struct TunnelFailed {
+    status: u16,
+    detail: String,
+}
+
+impl TunnelFailed {
+    fn new(status: u16, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            detail: detail.into(),
         }
+    }
+}
+
+impl std::fmt::Display for TunnelFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for TunnelFailed {}
+
+/// What a `CONNECT` client is told when the upstream tunnel failed with `error`.
+fn connect_failure_status(error: &(dyn std::error::Error + 'static)) -> &'static [u8] {
+    match error.downcast_ref::<TunnelFailed>().map(|e| e.status) {
+        Some(503) => b"HTTP/1.1 503 Service Unavailable\r\n\r\n",
+        Some(504) => b"HTTP/1.1 504 Gateway Timeout\r\n\r\n",
+        _ => b"HTTP/1.1 502 Bad Gateway\r\n\r\n",
+    }
+}
+
+/// Dial the Lens Sandbox upstream and ask it for a tunnel to `target`. Fails
+/// with [`TunnelFailed`], or with [`crate::blocked::UpstreamBlocked`] when the
+/// upstream's policy refuses `target`.
+async fn request_upstream_tunnel(
+    state: &Arc<ProxyState>,
+    target: &str,
+) -> Result<BoxedSandboxStream, Box<dyn std::error::Error + Send + Sync>> {
+    let Some(upstream) = state.upstream.lock().await.clone() else {
+        return Err(TunnelFailed::new(503, "Lens Sandbox upstream not configured yet").into());
     };
+    let mut stream = connect_sandbox_upstream(state, &upstream)
+        .await
+        .map_err(|e| {
+            let addr = format!("{}:{}", upstream.host, upstream.port);
+            TunnelFailed::new(502, format!("connect to Lens Sandbox upstream {addr}: {e}"))
+        })?;
     let mut connect_req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some(auth) = &upstream.auth_header {
         connect_req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
     }
     connect_req.push_str("\r\n");
-    upstream_stream.write_all(connect_req.as_bytes()).await?;
+    stream
+        .write_all(connect_req.as_bytes())
+        .await
+        .map_err(|e| TunnelFailed::new(502, format!("send CONNECT to the upstream: {e}")))?;
 
-    let (status, blocked) = match tokio::time::timeout(
+    let (status, blocked) = tokio::time::timeout(
         HEADER_READ_TIMEOUT,
-        read_response_status_unbuffered(&mut upstream_stream),
+        read_response_status_unbuffered(&mut stream),
     )
     .await
-    {
-        Ok(result) => result?,
-        Err(_) => {
-            emit_audit(state, target, "error", 504, actor);
-            return Err("upstream header read timeout".into());
-        }
-    };
+    .map_err(|_| TunnelFailed::new(504, "upstream header read timeout"))?
+    .map_err(|e| TunnelFailed::new(502, format!("read the upstream's CONNECT answer: {e}")))?;
     if blocked {
-        return Err(Box::new(crate::blocked::UpstreamBlocked));
+        return Err(crate::blocked::UpstreamBlocked.into());
     }
     if !status.starts_with("200") {
-        emit_audit(state, target, "error", 502, actor);
-        return Err(format!("Lens Sandbox upstream returned: {status}").into());
+        let detail = format!("Lens Sandbox upstream returned: {status}");
+        return Err(TunnelFailed::new(502, detail).into());
     }
-    Ok(upstream_stream)
+    Ok(stream)
 }
 
 /// Splice a policy-approved raw TCP connection to its original destination
@@ -4086,7 +4066,12 @@ async fn handle_transparent_tls(
                         );
                         return Ok(());
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        let session_bound = *state.denied_tunnel_timeout.read().unwrap();
+                        let _ = tokio::time::timeout(session_bound, answer_bad_gateway(tls_client))
+                            .await;
+                        return Err(e);
+                    }
                 }
             };
             tracing::debug!(target = %target_host, "transparent TLS LENS+MITM");
@@ -4095,6 +4080,19 @@ async fn handle_transparent_tls(
     }
 
     Ok(())
+}
+
+/// Answer the first request on an accepted TLS session with a `502`, then end
+/// the session. The request is read first, because a close with unread data
+/// resets the connection and can discard the answer.
+async fn answer_bad_gateway<S>(mut tls: S)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if crate::http_body::read_head(&mut tls).await.is_ok() {
+        tls.write_all(BAD_GATEWAY_RESPONSE).await.ok();
+        tls.shutdown().await.ok();
+    }
 }
 
 /// Refuse a transparent TLS connection to `target_host`, the SNI and the
@@ -5126,6 +5124,8 @@ pub(crate) mod tests {
     mod refused_call;
     #[path = "signed_door_tests.rs"]
     mod signed_door;
+    #[path = "tunnel_failure_tests.rs"]
+    mod tunnel_failure;
     use crate::blocked::BlockReason;
     use crate::blocked::tests::assert_blocked;
 
