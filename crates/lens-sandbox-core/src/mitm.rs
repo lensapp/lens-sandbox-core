@@ -4404,6 +4404,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mitm_refuses_a_second_request_hidden_behind_bare_line_feeds() {
+        let rules = vec![HttpRule {
+            method: Some("GET".to_string()),
+            path: Some("/public/**".to_string()),
+            ..Default::default()
+        }];
+        let (_err, response, audits) = run_mitm_harness_with_rules(
+            vec![],
+            rules,
+            b"GET /public/x HTTP/1.1\r\nHost: test.example.com\r\nX: a\n\n\
+              DELETE /admin HTTP/1.1\r\nHost: test.example.com\r\n\r\n",
+            true,
+        )
+        .await;
+
+        assert!(response.contains("403 Forbidden"), "got: {response}");
+        assert!(
+            response.contains("X-Sandbox-Blocked: ambiguous-target"),
+            "got: {response}"
+        );
+        assert_eq!(audits[0]["metadata"]["ambiguous_path"], true);
+    }
+
+    #[tokio::test]
     async fn mitm_refuses_a_path_a_credential_makes_ambiguous_on_a_route_without_rules() {
         let (_headers, response, audits) = run_mitm_harness_full(
             vec![],

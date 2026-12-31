@@ -154,8 +154,15 @@ pub(crate) const AMBIGUOUS_PATH: &str = "ambiguous_path";
 /// the one the rules judge, if it could. The head goes on as sent, so whitespace
 /// that ends the target here, such as a no-break space, may not end it there,
 /// and a control character such as a NUL may end it there. A server may skip an
-/// empty first line and read the next one as the request line.
+/// empty first line and read the next one as the request line. A server may also
+/// end a line at a bare line feed, and so read a second request inside a header.
 pub(crate) fn ambiguous_target(head: &str) -> Option<&'static str> {
+    if head
+        .split("\r\n")
+        .any(|line| line.contains(['\r', '\n', '\0']))
+    {
+        return Some(NOT_CLEAN_LINES);
+    }
     let request_line = head.split("\r\n").next().unwrap_or_default();
     let breaks = |c: char| c.is_whitespace() || c.is_control();
     let words: Vec<&str> = request_line.split(' ').collect();
@@ -172,6 +179,9 @@ pub(crate) fn ambiguous_target(head: &str) -> Option<&'static str> {
     is_ambiguous_path(path)
         .then_some("the path has a `..` or a `#`, which servers read in different ways")
 }
+
+const NOT_CLEAN_LINES: &str =
+    "the head has a bare CR, a bare LF or a NUL, which servers read in different ways";
 
 const NOT_A_REQUEST_LINE: &str =
     "the request line is not a method, a target and a version with one space between them";
@@ -501,6 +511,27 @@ mod tests {
             let sent = format!("{before}{}", head("/llm/../admin"));
             assert!(ambiguous_target(&sent).is_some(), "{sent:?}");
         }
+    }
+
+    #[test]
+    fn a_head_that_its_origin_could_split_in_another_place_is_denied() {
+        for field in [
+            "X: a\n\nDELETE /admin HTTP/1.1",
+            "X: a\nTransfer-Encoding: chunked",
+            "X: a\rY: b",
+            "X: a\r",
+            "X: a\n",
+            "\nX: a",
+            "X: a\0",
+        ] {
+            let without_end = format!("GET /llm HTTP/1.1\r\nHost: api.example\r\n{field}");
+            let sent = format!("{without_end}\r\n\r\n");
+            assert!(ambiguous_target(&without_end).is_some(), "{without_end:?}");
+            assert!(ambiguous_target(&sent).is_some(), "{sent:?}");
+        }
+        let without_end = "GET /llm HTTP/1.1\r\nHost: api.example\r\nX:\ta b\r\nY: \u{e9}";
+        assert_eq!(ambiguous_target(without_end), None);
+        assert_eq!(ambiguous_target(&format!("{without_end}\r\n\r\n")), None);
     }
 
     fn route(verdict: &str, rules: Value) -> Value {

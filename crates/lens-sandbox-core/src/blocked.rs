@@ -52,7 +52,7 @@ pub(crate) enum BlockReason {
     /// The destination is on the metadata floor, a link-local address or an
     /// instance metadata service, which no rule opens.
     InstanceMetadata,
-    /// Servers could read the request's target in different ways (see
+    /// Servers could read the request's target or head in different ways (see
     /// [`crate::decision::ambiguous_target`]), so no rule opens it.
     AmbiguousTarget,
     /// The request is one of a `deny` rule's refused calls (see
@@ -215,8 +215,9 @@ impl BlockReason {
             ),
             Self::AmbiguousTarget => Some(
                 "Its path has a `..` segment or a `#`, or its request line is not a method, a \
-                 target and a version with one space between them, as sent or with its credential; \
-                 servers read these in different ways, so no rule can allow it",
+                 target and a version with one space between them, as sent or with its credential, or \
+                 its head has a bare CR, a bare LF or a NUL; servers read these in different ways, so \
+                 no rule can allow it",
             ),
             _ => None,
         }
