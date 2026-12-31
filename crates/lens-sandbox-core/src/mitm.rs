@@ -379,6 +379,8 @@ where
                 match crate::proxy::dial_upstream_tunnel(ctx.state, &target, ctx.actor).await {
                     Ok(upstream) => upstream,
                     Err(e) => {
+                        // Either branch has its own record of the request.
+                        meta.audit.discard();
                         if e.is::<crate::blocked::UpstreamBlocked>() {
                             let reason = crate::blocked::BlockReason::UpstreamPolicy;
                             let refusal = crate::blocked::response(
@@ -405,11 +407,13 @@ where
                         } else {
                             // `dial_upstream_tunnel` has audited the failure
                             // already; the client is still owed an answer.
-                            meta.audit.discard();
-                            tls_client
-                                .write_all(crate::proxy::BAD_GATEWAY_RESPONSE)
-                                .await
-                                .ok();
+                            let (response, _) = crate::proxy::dial_failure_response(
+                                ctx.state.block_label(),
+                                e.as_ref(),
+                                &target,
+                                "",
+                            );
+                            tls_client.write_all(&response).await.ok();
                             tls_client.shutdown().await.ok();
                         }
                         return Err(e);

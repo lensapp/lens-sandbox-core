@@ -73,10 +73,26 @@ fn assert_audited_once_as_a_failed_dial(
     event
 }
 
+fn assert_untrusted_certificate(event: &serde_json::Value) {
+    let error = event["metadata"]["error"].as_str().unwrap_or_default();
+    assert!(error.contains("UnknownIssuer"), "{event}");
+}
+
+/// Everything `client` is told until the connection closes.
+async fn read_to_close(client: &mut TcpStream) -> String {
+    use tokio::io::AsyncReadExt;
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut response))
+        .await
+        .expect("the connection closes")
+        .unwrap();
+    String::from_utf8(response).unwrap()
+}
+
 #[tokio::test]
 async fn an_origin_whose_certificate_is_not_trusted_is_answered_502() {
     for door in DOORS {
-        let (upstream, _untrusted_ca, _origin) =
+        let (upstream, _untrusted_ca, origin) =
             tls_origin_behind_a_tunnel("api.example.test", "unreachable").await;
         let (state, mut rx) = intercepting_state(upstream).await;
         let response = send(&state, door).await;
@@ -87,6 +103,8 @@ async fn an_origin_whose_certificate_is_not_trusted_is_answered_502() {
         let event = assert_audited_once_as_a_failed_dial(&mut rx, &format!("{door:?}"));
         assert_eq!(event["method"], "GET", "{door:?}: {event}");
         assert_eq!(event["path"], "/v1/x", "{door:?}: {event}");
+        assert_untrusted_certificate(&event);
+        origin.await.expect_err("the proxy ended the handshake");
     }
 }
 
@@ -162,23 +180,188 @@ async fn a_connect_with_no_upstream_is_answered_503() {
 
 #[tokio::test]
 async fn an_absolute_https_request_to_an_untrusted_origin_is_answered_502_once() {
-    let (upstream, _untrusted_ca, _origin) =
+    let (upstream, _untrusted_ca, origin) =
         tls_origin_behind_a_tunnel("api.example.test", "unreachable").await;
     let (state, mut rx) = intercepting_state(upstream).await;
     let (mut client, server) = socket_pair().await;
-    let handler = https_forward(
-        &state,
-        server,
-        b"GET https://api.example.test/v1/x HTTP/1.1\r\nHost: api.example.test\r\n\r\n",
-    );
-    let response = read_response(&mut client).await;
+    let handler = https_forward(&state, server, GET_HTTPS);
+    let response = read_to_close(&mut client).await;
     handler
         .await
         .unwrap()
         .expect_err("the request reached no origin");
+    assert_eq!(response.as_bytes(), BAD_GATEWAY_RESPONSE);
+    let event = assert_audited_once_as_a_failed_dial(&mut rx, "absolute form");
+    assert_untrusted_certificate(&event);
+    origin.await.expect_err("the proxy ended the handshake");
+}
+
+const GET_HTTPS: &[u8] =
+    b"GET https://api.example.test/v1/x HTTP/1.1\r\nHost: api.example.test\r\n\r\n";
+
+/// An upstream that resets the connection once it has read the `CONNECT`.
+async fn resetting_upstream() -> SandboxUpstream {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        read_until_double_crlf(&mut conn).await.unwrap();
+        conn.set_zero_linger().unwrap();
+    });
+    SandboxUpstream {
+        host: "127.0.0.1".to_string(),
+        port,
+        auth_header: None,
+        tls: false,
+        plain_http: UpstreamPlainHttp::Tunnel,
+    }
+}
+
+#[tokio::test]
+async fn an_absolute_https_request_whose_upstream_resets_is_told_why() {
+    let (state, mut rx) = intercepting_state(resetting_upstream().await).await;
+    let (mut client, server) = socket_pair().await;
+    let handler = https_forward(&state, server, GET_HTTPS);
+    let response = read_to_close(&mut client).await;
+    handler.await.unwrap().expect_err("the tunnel did not open");
     assert!(
         response.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
         "{response:?}"
     );
-    assert_audited_once_as_a_failed_dial(&mut rx, "absolute form");
+    assert!(
+        response.contains("\r\nProxy-Status: sandbox; error=destination_unavailable\r\n"),
+        "{response:?}"
+    );
+    let event = assert_audited_once_as_a_failed_dial(&mut rx, "reset");
+    assert_eq!(
+        event["metadata"]["proxy_status"], "destination_unavailable",
+        "{event}"
+    );
+}
+
+#[tokio::test]
+async fn a_plain_http_request_whose_tunnel_does_not_open_is_answered_502() {
+    for answer in [&b"HTTP/1.1 502 Bad Gateway\r\n\r\n"[..], b""] {
+        let (state, mut rx) = intercepting_state(upstream_answering(answer).await).await;
+        let response = plain_http_answer(&state).await;
+        let context = String::from_utf8_lossy(answer);
+        assert_eq!(response.as_bytes(), BAD_GATEWAY_RESPONSE, "{context:?}");
+        let event = assert_audited_once_as_a_failed_dial(&mut rx, &context);
+        assert_eq!(event["method"], "GET", "{event}");
+        assert_eq!(event["path"], "/v1/x", "{event}");
+    }
+}
+
+#[tokio::test]
+async fn a_plain_http_request_with_no_upstream_is_answered_503() {
+    let (state, mut rx) = test_state();
+    install_v1_route(&state, Verdict::Allow, Transport::Upstream);
+    let response = plain_http_answer(&state).await;
+    assert!(response.starts_with("HTTP/1.1 503 "), "{response:?}");
+    let events = drain_audit_lines(&mut rx);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["status_code"], 503, "{events:?}");
+}
+
+#[tokio::test]
+async fn the_text_of_the_upstreams_answer_is_not_audited() {
+    let upstream = upstream_answering(b"HTTP/1.1 502 token=SECRET\r\n\r\n").await;
+    let (state, mut rx) = intercepting_state(upstream).await;
+    send(&state, Door::TransparentTls).await;
+    let event = assert_audited_once_as_a_failed_dial(&mut rx, "answer text");
+    assert_eq!(
+        event["metadata"]["error"], "Lens Sandbox upstream answered CONNECT with 502",
+        "{event}"
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_of_a_tunnel_opened_on_demand_is_audited_only_as_a_refusal() {
+    let upstream = upstream_answering(UPSTREAM_POLICY_REFUSAL).await;
+    let (state, mut rx) = intercepting_state(upstream).await;
+    answer_token_requests_for(&state, "api.example.test");
+    send(&state, Door::Connect).await;
+    let events = drain_audit_lines(&mut rx);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["result"], "failure", "{events:?}");
+}
+
+/// A client that takes no answer: every write to it fails.
+struct Gone;
+
+impl AsyncRead for Gone {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for Gone {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn an_answer_to_a_client_that_has_gone_is_not_tried_again() {
+    let mut client = Answered::new(Gone);
+    client.write_all(b"HTTP/1.1 502").await.unwrap_err();
+    assert!(client.answered);
+}
+
+#[tokio::test]
+async fn a_client_whose_upstream_resets_is_told_the_reason_that_is_audited() {
+    for door in ["plain http", "transparent TLS", "on demand"] {
+        let (state, mut rx) = intercepting_state(resetting_upstream().await).await;
+        let response = match door {
+            "plain http" => plain_http_answer(&state).await,
+            "transparent TLS" => send(&state, Door::TransparentTls).await,
+            _ => {
+                answer_token_requests_for(&state, "api.example.test");
+                send(&state, Door::Connect).await
+            }
+        };
+        let event = assert_audited_once_as_a_failed_dial(&mut rx, door);
+        let audited = event["metadata"]["proxy_status"].as_str().unwrap();
+        assert!(
+            response.contains(&format!("\r\nProxy-Status: sandbox; error={audited}\r\n")),
+            "{door}: {response:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_a_status_of_exactly_200_opens_a_tunnel() {
+    for answer in [
+        &b"HTTP/1.1 2000 Invalid\r\n\r\n"[..],
+        b"HTTP/1.1 0200 Invalid\r\n\r\n",
+        b"HTTP/1.1 +200 Invalid\r\n\r\n",
+    ] {
+        let (state, mut rx) = intercepting_state(upstream_answering(answer).await).await;
+        let response = plain_http_answer(&state).await;
+        let context = String::from_utf8_lossy(answer);
+        assert_eq!(response.as_bytes(), BAD_GATEWAY_RESPONSE, "{context:?}");
+        assert_audited_once_as_a_failed_dial(&mut rx, &context);
+    }
 }
