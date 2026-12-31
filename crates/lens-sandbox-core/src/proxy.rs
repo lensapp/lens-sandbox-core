@@ -11419,6 +11419,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_second_request_hidden_behind_bare_line_feeds_is_refused_at_the_proxy_door() {
+        rustls::crypto::aws_lc_rs::default_provider()
+            .install_default()
+            .ok();
+        for scheme in ["http", "https"] {
+            let (state, _rx) = test_state();
+            install_catch_all_allow(&state);
+            let request = format!(
+                "GET {scheme}://10.0.0.5/public HTTP/1.1\r\nHost: 10.0.0.5\r\n\
+                 X: a\n\nDELETE /admin HTTP/1.1\nHost: 10.0.0.5\nY: b\r\n\r\n"
+            );
+            let response = proxy_door_answer(&state, request.as_bytes()).await;
+            assert!(response.starts_with("HTTP/1.1 403"), "{scheme}: {response}");
+            assert!(
+                response.contains("(reason: ambiguous-target)"),
+                "{scheme}: {response}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_caller_with_no_known_process_is_judged_at_the_proxy_door() {
         rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
