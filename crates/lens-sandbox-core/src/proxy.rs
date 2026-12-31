@@ -3312,6 +3312,21 @@ pub(crate) async fn dial_upstream_tunnel(
     target: &str,
     actor: &crate::peer_process::ActorContext,
 ) -> Result<BoxedSandboxStream, Box<dyn std::error::Error + Send + Sync>> {
+    let tunnel = dial_unaudited_tunnel(state, target).await;
+    if let Err(e) = &tunnel
+        && !e.is::<crate::blocked::UpstreamBlocked>()
+    {
+        audit_failed_tunnel(state, target, e.as_ref(), actor);
+    }
+    tunnel
+}
+
+/// [`dial_upstream_tunnel`], with no audit, for a door that has read the request
+/// already and audits the failure in its record.
+pub(crate) async fn dial_unaudited_tunnel(
+    state: &Arc<ProxyState>,
+    target: &str,
+) -> Result<BoxedSandboxStream, Box<dyn std::error::Error + Send + Sync>> {
     let tunnel = async {
         let (upstream, stream) = dial_sandbox_upstream(state).await?;
         open_tunnel(stream, &upstream, target).await
@@ -3320,11 +3335,20 @@ pub(crate) async fn dial_upstream_tunnel(
     if let Err(e) = &tunnel
         && !e.is::<crate::blocked::UpstreamBlocked>()
     {
-        let status = tunnel_failure_status(e.as_ref());
-        tracing::warn!(target = %target, status, error = %e, "upstream tunnel failed");
-        audit_failed_dial(state, target, DialAudit::Error(status), e.as_ref(), actor);
+        tracing::warn!(target = %target, status = tunnel_failure_status(e.as_ref()), error = %e, "upstream tunnel failed");
     }
     tunnel
+}
+
+/// Audit a tunnel to `target` that did not open, by its target.
+pub(crate) fn audit_failed_tunnel(
+    state: &Arc<ProxyState>,
+    target: &str,
+    error: &(dyn std::error::Error + 'static),
+    actor: &crate::peer_process::ActorContext,
+) {
+    let audit = DialAudit::Error(tunnel_failure_status(error));
+    audit_failed_dial(state, target, audit, error, actor);
 }
 
 /// A failure of the upstream that is audited with a status other than `502`.
@@ -3346,7 +3370,7 @@ impl std::fmt::Display for UpstreamUnavailable {
 impl std::error::Error for UpstreamUnavailable {}
 
 /// The status that a failure to go through the upstream is audited with.
-fn tunnel_failure_status(error: &(dyn std::error::Error + 'static)) -> u16 {
+pub(crate) fn tunnel_failure_status(error: &(dyn std::error::Error + 'static)) -> u16 {
     match error.downcast_ref::<UpstreamUnavailable>() {
         Some(UpstreamUnavailable::NotConfigured) => 503,
         Some(UpstreamUnavailable::HeaderTimeout) => 504,

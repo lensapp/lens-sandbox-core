@@ -319,28 +319,29 @@ where
                 Some(redirect) => (redirect.host.clone(), redirect.port),
                 None => (host, port),
             };
-            let dial = async || {
-                // Through the policy-aware dial, not a bare one: an `egress.tcp`
-                // CIDR rule binds by address, so this is the first point at which
-                // it can be applied to a target the client named. Skipping it
-                // would let a CIDR deny hold on the transparent door and not here.
-                let target_stream = crate::proxy::connect_egress_under_policy(
-                    ctx.state,
-                    &format!("{host}:{port}"),
-                    port,
-                    ctx.actor.process(),
-                    crate::proxy::Gated::NotAsked,
-                )
-                .await?;
-                connect_upstream_tls(target_stream, &host, None, ctx.extra_ca_certs).await
-            };
-            let mut tls_upstream = match dial().await {
-                Ok(upstream) => upstream,
-                Err(e) => {
-                    answer_failed_dial(&mut tls_client, &meta, ctx, e.as_ref()).await;
-                    return Err(e);
+            let dial = async |tls_client: &mut C| {
+                let dialled = async {
+                    // Through the policy-aware dial, not a bare one: an `egress.tcp`
+                    // CIDR rule binds by address, so this is the first point at which
+                    // it can be applied to a target the client named. Skipping it
+                    // would let a CIDR deny hold on the transparent door and not here.
+                    let target_stream = crate::proxy::connect_egress_under_policy(
+                        ctx.state,
+                        &format!("{host}:{port}"),
+                        port,
+                        ctx.actor.process(),
+                        crate::proxy::Gated::NotAsked,
+                    )
+                    .await?;
+                    connect_upstream_tls(target_stream, &host, None, ctx.extra_ca_certs).await
                 }
+                .await;
+                if let Err(e) = &dialled {
+                    answer_failed_dial(tls_client, &meta, ctx, e.as_ref()).await;
+                }
+                dialled
             };
+            let mut tls_upstream = dial(&mut tls_client).await?;
             write_request_head_and_body(&mut tls_upstream, &modified, &meta).await?;
             match &meta.redirect {
                 // The answer is in the backend's format and the sandbox is
@@ -376,49 +377,7 @@ where
         }
         UpstreamMode::TunnelOnDemand { target } => {
             let upstream =
-                match crate::proxy::dial_upstream_tunnel(ctx.state, &target, ctx.actor).await {
-                    Ok(upstream) => upstream,
-                    Err(e) => {
-                        // Either branch has its own record of the request.
-                        meta.audit.discard();
-                        if e.is::<crate::blocked::UpstreamBlocked>() {
-                            let reason = crate::blocked::BlockReason::UpstreamPolicy;
-                            let refusal = crate::blocked::response(
-                                ctx.state.block_label(),
-                                reason.clone(),
-                                &meta.method,
-                                target_host,
-                                &meta.path,
-                            );
-                            tls_client.write_all(&refusal).await.ok();
-                            tls_client.shutdown().await.ok();
-                            // Audited by the request it refused, as a refused
-                            // `CONNECT` is once its tunnel is answered.
-                            crate::proxy::emit_refused_https(
-                                ctx.state,
-                                &target,
-                                &reason,
-                                Some(&crate::blocked::SeenRequest::new(
-                                    meta.shown.method(),
-                                    meta.shown.path(),
-                                )),
-                                ctx.actor,
-                            );
-                        } else {
-                            // `dial_upstream_tunnel` has audited the failure
-                            // already; the client is still owed an answer.
-                            let (response, _) = crate::proxy::dial_failure_response(
-                                ctx.state.block_label(),
-                                e.as_ref(),
-                                &target,
-                                "",
-                            );
-                            tls_client.write_all(&response).await.ok();
-                            tls_client.shutdown().await.ok();
-                        }
-                        return Err(e);
-                    }
-                };
+                open_tunnel_or_answer(&mut tls_client, &target, target_host, &meta, ctx).await?;
             relay_through_tunnel(
                 tls_client,
                 upstream,
@@ -470,6 +429,86 @@ async fn answer_failed_dial<C>(
     tls_client.shutdown().await.ok();
 }
 
+/// Open a tunnel to `target` for the request `meta`. On failure the client is
+/// answered, and the request is audited by one record, before the error returns.
+async fn open_tunnel_or_answer<C>(
+    tls_client: &mut C,
+    target: &str,
+    target_host: &str,
+    meta: &RequestMeta,
+    ctx: &MitmContext<'_>,
+) -> Result<crate::proxy::BoxedSandboxStream, Box<dyn std::error::Error + Send + Sync>>
+where
+    C: AsyncWrite + Unpin,
+{
+    let error = match crate::proxy::dial_unaudited_tunnel(ctx.state, target).await {
+        Ok(upstream) => return Ok(upstream),
+        Err(e) => e,
+    };
+    let response = if error.is::<crate::blocked::UpstreamBlocked>() {
+        let reason = crate::blocked::BlockReason::UpstreamPolicy;
+        // Audited by the request it refused, as a refused `CONNECT` is once its
+        // tunnel is answered.
+        meta.audit.discard();
+        crate::proxy::emit_refused_https(
+            ctx.state,
+            target,
+            &reason,
+            Some(&crate::blocked::SeenRequest::new(
+                meta.shown.method(),
+                meta.shown.path(),
+            )),
+            ctx.actor,
+        );
+        crate::blocked::response(
+            ctx.state.block_label(),
+            reason,
+            &meta.method,
+            target_host,
+            &meta.path,
+        )
+    } else {
+        // The request's own record carries the failure when there is one; it
+        // has gone already when an `llm` route redirected the request.
+        let status = crate::proxy::tunnel_failure_status(error.as_ref());
+        let metadata = if status == 502 {
+            crate::proxy::failed_dial_metadata(error.as_ref())
+        } else {
+            serde_json::Map::new()
+        };
+        if !meta.audit.failed(status, metadata) {
+            crate::proxy::audit_failed_tunnel(ctx.state, target, error.as_ref(), ctx.actor);
+        }
+        crate::proxy::dial_failure_response(ctx.state.block_label(), error.as_ref(), target, "").0
+    };
+    tls_client.write_all(&response).await.ok();
+    tls_client.shutdown().await.ok();
+    Err(error)
+}
+
+/// Complete the TLS handshake with the origin through an open tunnel. On
+/// failure the client is answered, and the request audited, before the error
+/// returns.
+async fn connect_tunnel_tls_or_answer<C>(
+    tls_client: &mut C,
+    upstream: crate::proxy::BoxedSandboxStream,
+    target_host: &str,
+    meta: &RequestMeta,
+    ctx: &MitmContext<'_>,
+) -> Result<
+    tokio_rustls::client::TlsStream<crate::proxy::BoxedSandboxStream>,
+    Box<dyn std::error::Error + Send + Sync>,
+>
+where
+    C: AsyncWrite + Unpin,
+{
+    let connected = connect_upstream_tls(upstream, target_host, None, ctx.extra_ca_certs).await;
+    if let Err(e) = &connected {
+        answer_failed_dial(tls_client, meta, ctx, e.as_ref()).await;
+    }
+    connected
+}
+
 /// Forward the request through an open tunnel and relay what comes back.
 /// `reopen` is the tunnel target, when another tunnel to it can be opened to
 /// send the request again.
@@ -486,20 +525,14 @@ where
     C: AsyncRead + AsyncWrite + Unpin + Send,
 {
     let mut tls_upstream =
-        match connect_upstream_tls(upstream, target_host, None, ctx.extra_ca_certs).await {
-            Ok(tls_upstream) => tls_upstream,
-            Err(e) => {
-                answer_failed_dial(&mut tls_client, meta, ctx, e.as_ref()).await;
-                return Err(e);
-            }
-        };
+        connect_tunnel_tls_or_answer(&mut tls_client, upstream, target_host, meta, ctx).await?;
     write_request_head_and_body(&mut tls_upstream, modified, meta).await?;
     let denial = match reopen {
         Some(target) => {
-            let dial = async || {
+            let dial = async |tls_client: &mut C| {
                 let upstream =
-                    crate::proxy::open_upstream_tunnel(ctx.state, target, ctx.actor).await?;
-                connect_upstream_tls(upstream, target_host, None, ctx.extra_ca_certs).await
+                    open_tunnel_or_answer(tls_client, target, target_host, meta, ctx).await?;
+                connect_tunnel_tls_or_answer(tls_client, upstream, target_host, meta, ctx).await
             };
             forward_renewing(tls_client, tls_upstream, meta, ctx.state, dial).await?
         }
@@ -643,7 +676,8 @@ where
 /// refused it `401` and a header credential it carried has been renewed since.
 ///
 /// `dial` opens a new connection to the same origin: the first one is closed,
-/// since the request asked for `Connection: close`. The second answer is
+/// since the request asked for `Connection: close`. It answers the client itself
+/// when it fails. The second answer is
 /// relayed whatever it is, so a request is sent at most twice.
 async fn forward_renewing<C, U, D>(
     mut tls_client: C,
@@ -655,7 +689,7 @@ async fn forward_renewing<C, U, D>(
 where
     C: AsyncRead + AsyncWrite + Unpin + Send,
     U: AsyncRead + AsyncWrite + Unpin + Send,
-    D: AsyncFnOnce() -> Result<U, Box<dyn std::error::Error + Send + Sync>>,
+    D: AsyncFnOnce(&mut C) -> Result<U, Box<dyn std::error::Error + Send + Sync>>,
 {
     let head = match relay(&mut tls_client, &mut tls_upstream, meta, Some(state)).await? {
         Relayed::Over(denial) => return Ok(denial),
@@ -668,7 +702,7 @@ where
         path = %meta.shown.path(),
         "origin refused a credential renewed in flight — sending the request once more"
     );
-    let mut tls_upstream = dial().await?;
+    let mut tls_upstream = dial(&mut tls_client).await?;
     write_request_head_and_body(&mut tls_upstream, &head, meta).await?;
     match relay(&mut tls_client, &mut tls_upstream, meta, None).await? {
         Relayed::Over(denial) => Ok(denial),

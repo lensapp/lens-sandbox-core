@@ -84,7 +84,8 @@ impl PendingAudit {
 
     /// Send the record as a request that reached no origin: an `error` with
     /// the proxy's own `status`, and `metadata` added to what it carries.
-    /// Returns whether there was a record to send.
+    /// Returns whether a record was sent: there may be none, and the audit
+    /// channel it was made for may have closed since.
     pub(crate) fn failed(
         &self,
         status: u16,
@@ -106,8 +107,7 @@ impl PendingAudit {
                 }
             }
         }
-        let _ = held.tx.send(held.event.to_string());
-        true
+        held.tx.send(held.event.to_string()).is_ok()
     }
 
     /// Drop the record unsent: the request is audited by another record.
@@ -214,6 +214,14 @@ mod tests {
             })
         );
         assert!(rx.try_recv().is_err(), "the record is sent once");
+    }
+
+    #[test]
+    fn a_failure_whose_channel_has_closed_is_not_reported_as_sent() {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let audit = PendingAudit::new(tx, serde_json::json!({ "result": "success" }));
+        drop(rx);
+        assert!(!audit.failed(502, serde_json::Map::new()));
     }
 
     #[test]

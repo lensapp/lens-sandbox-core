@@ -365,3 +365,100 @@ async fn only_a_status_of_exactly_200_opens_a_tunnel() {
         assert_audited_once_as_a_failed_dial(&mut rx, &context);
     }
 }
+
+fn install_bearer(state: &ProxyState, value: &str) {
+    state.credential_injections.write().unwrap().insert(
+        "api.example.test".to_string(),
+        vec![CredentialInjection {
+            placeholder: None,
+            header: "Authorization".to_string(),
+            value: format!("Bearer {value}"),
+            body: None,
+            rules: vec![],
+        }],
+    );
+}
+
+/// A request in a tunnel opened on demand, whose origin answers `401` after the
+/// credential was renewed, so that a second tunnel is asked for. The upstream
+/// answers that second `CONNECT` with `second_answer`, and closes.
+async fn resent_through(second_answer: &'static [u8]) -> (String, mpsc::UnboundedReceiver<String>) {
+    use rustls::pki_types::pem::PemObject;
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let origin_ca = crate::ca::EphemeralCa::new().unwrap();
+    let trusted =
+        rustls::pki_types::CertificateDer::pem_slice_iter(origin_ca.ca_cert_pem().as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(
+        crate::mitm::build_ephemeral_server_config(&origin_ca, "api.example.test").unwrap(),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (state, rx) = intercepting_state(SandboxUpstream {
+        host: "127.0.0.1".to_string(),
+        port,
+        auth_header: None,
+        tls: false,
+        plain_http: UpstreamPlainHttp::Tunnel,
+    })
+    .await;
+    *state.extra_ca_certs.write().unwrap() = trusted;
+    answer_token_requests_for(&state, "api.example.test");
+    install_bearer(&state, "old-key");
+
+    let renewed = state.clone();
+    let upstream = tokio::spawn(async move {
+        let (mut first, _) = listener.accept().await.unwrap();
+        read_until_double_crlf(&mut first).await.unwrap();
+        first
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        let mut tls = acceptor.accept(first).await.unwrap();
+        read_until_double_crlf(&mut tls).await.unwrap();
+        install_bearer(&renewed, "new-key");
+        tls.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        tls.shutdown().await.ok();
+        let (mut second, _) = listener.accept().await.unwrap();
+        read_until_double_crlf(&mut second).await.unwrap();
+        second.write_all(second_answer).await.unwrap();
+    });
+    let response = send(&state, Door::Connect).await;
+    upstream.await.unwrap();
+    (response, rx)
+}
+
+#[tokio::test]
+async fn a_refusal_of_the_tunnel_a_request_is_sent_again_in_is_audited_only_as_a_refusal() {
+    let (response, mut rx) = resent_through(UPSTREAM_POLICY_REFUSAL).await;
+    assert_eq!(
+        crate::blocked::tests::parse(&response).1,
+        Some("upstream-policy"),
+        "{response}"
+    );
+    let events = drain_audit_lines(&mut rx);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["result"], "failure", "{events:?}");
+}
+
+#[tokio::test]
+async fn a_request_that_cannot_be_sent_again_is_answered_502() {
+    for second_answer in [
+        &b"HTTP/1.1 502 Bad Gateway\r\n\r\n"[..],
+        b"HTTP/1.1 200 Connection Established\r\n\r\n",
+    ] {
+        let (response, mut rx) = resent_through(second_answer).await;
+        let context = String::from_utf8_lossy(second_answer);
+        assert!(
+            response.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "{context:?}: {response:?}"
+        );
+        let event = assert_audited_once_as_a_failed_dial(&mut rx, &context);
+        assert_eq!(event["method"], "GET", "{event}");
+        assert_eq!(event["path"], "/v1/x", "{event}");
+        assert_eq!(event["metadata"]["resent_after_renewal"], true, "{event}");
+    }
+}
