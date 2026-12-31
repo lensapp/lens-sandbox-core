@@ -424,3 +424,72 @@ async fn a_tcp_rule_that_refuses_the_resolved_address_stays_a_refusal_on_the_pla
     );
     assert!(!events.iter().any(|e| e["result"] == "error"), "{events:?}");
 }
+
+/// An `llm` route that sends a chat request on `HOST` to a backend, which has a
+/// credential of its own.
+fn redirect_to_a_backend(state: &Arc<ProxyState>) {
+    intercept(state);
+    let llm = serde_json::from_value(serde_json::json!({
+        "backends": [{
+            "id": "local",
+            "url": "https://backend.example.test/v1/chat/completions",
+            "modelMap": [{ "match": "claude-*", "model": "some-model" }],
+        }],
+        "routes": [{
+            "match": { "domain": HOST, "path": "/v1/messages" },
+            "translate": { "from": "anthropicMessages", "to": "openaiChat" },
+            "backend": "local",
+        }],
+    }))
+    .unwrap();
+    let llm = crate::llm::LlmRouting::from_policy(&llm).unwrap();
+    state.policy.write().unwrap().llm = Arc::new(llm);
+    state.credential_injections.write().unwrap().insert(
+        "backend.example.test".into(),
+        vec![CredentialInjection {
+            credential_id: "BACKEND_KEY".into(),
+            placeholder: None,
+            header: "Authorization".into(),
+            value: "Bearer some-secret".into(),
+            body: None,
+            rules: vec![],
+        }],
+    );
+}
+
+#[tokio::test]
+async fn a_chat_request_whose_backend_is_not_reached_is_audited_once_and_names_no_credential() {
+    let denied = "203.0.113.9".parse().unwrap();
+    for (lookup, result) in [
+        (Lookup::Fails, "error"),
+        (Lookup::Answers(denied), "failure"),
+    ] {
+        let (state, _egress, mut rx) = host_state(lookup);
+        redirect_to_a_backend(&state);
+        state.policy.write().unwrap().tcp_egress = crate::routing::parse_tcp_egress(
+            &serde_json::json!([{"match": "203.0.113.0/24:443", "verdict": "deny"}]),
+        )
+        .unwrap();
+        let (mut client, server) = socket_pair().await;
+        let handler = tokio::spawn(serve_explicit(server, test_actor(), state.clone()));
+        let body =
+            r#"{"model":"claude-x","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+        let request = format!(
+            "POST https://{HOST}/v1/messages HTTP/1.1\r\nHost: {HOST}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+        read_all(&mut client).await;
+        let _ = tokio::time::timeout(ANSWER_WITHIN, handler).await.unwrap();
+
+        let events = drain_audit_lines(&mut rx);
+        assert_eq!(events.len(), 1, "{lookup:?}: {events:?}");
+        assert_eq!(events[0]["result"], result, "{lookup:?}: {events:?}");
+        assert_eq!(
+            events[0]["metadata"]["credential_ids"],
+            serde_json::Value::Null,
+            "{lookup:?}: {events:?}"
+        );
+    }
+}

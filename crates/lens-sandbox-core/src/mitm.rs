@@ -14,7 +14,7 @@ use crate::ca::EphemeralCa;
 use crate::decision::grants_an_upgrade;
 use crate::http_body::{BodyFraming, determine_body_framing};
 use crate::policy_schema::GraphqlMatcher;
-use crate::proxy::CredentialInjection;
+use crate::proxy::{CredentialInjection, UriPlaceholder};
 use crate::routing::{CONFLICT_REASON, HttpRule};
 
 /// How to reach the upstream server after terminating client TLS.
@@ -39,7 +39,7 @@ pub struct MitmContext<'a> {
     pub audit_tx: &'a Option<tokio::sync::mpsc::UnboundedSender<String>>,
     pub extra_ca_certs: &'a [rustls::pki_types::CertificateDer<'static>],
     /// Credential placeholder → real value pairs for URI rewriting.
-    pub placeholder_map: &'a [(String, String)],
+    pub placeholder_map: &'a [UriPlaceholder],
     /// Proxy state for credential-gate dispatch (placeholder index,
     /// pending table, fresh-state reads after `Allow`).
     pub state: &'a std::sync::Arc<crate::proxy::ProxyState>,
@@ -112,7 +112,7 @@ struct Resend {
     match_host: String,
     /// The URI placeholders the request line was rewritten with. A renewal of
     /// one of these is not looked for; the line is rewritten as it was.
-    placeholders: Vec<(String, String)>,
+    placeholders: Vec<UriPlaceholder>,
     /// What an MCP rule read of the request, to check the new head against.
     mcp: Option<crate::mcp::RequestInfo>,
     /// The length of the body read whole, sent again after the head.
@@ -123,7 +123,7 @@ impl Resend {
     /// The head to send again, when a header credential this request carried
     /// now has another value; `None` when nothing it carried was renewed, or
     /// the new head would not pass where the first one did.
-    fn renewed_head(&self, state: &Arc<crate::proxy::ProxyState>) -> Option<String> {
+    fn renewed_head(&self, state: &Arc<crate::proxy::ProxyState>) -> Option<RenewedHead> {
         let current = crate::proxy::collect_header_injections(state, &self.match_host);
         let sent = matching_injections(&self.head, &self.sent);
         let now = matching_injections(&self.head, &current);
@@ -149,11 +149,22 @@ impl Resend {
         {
             return None;
         }
-        Some(match self.body_len {
-            Some(len) => crate::http_body::reframe_head_as_content_length(&head, len),
-            None => head,
+        let credential_ids = credentials_sent(&self.head, &current, &self.placeholders);
+        Some(RenewedHead {
+            head: match self.body_len {
+                Some(len) => crate::http_body::reframe_head_as_content_length(&head, len),
+                None => head,
+            },
+            credential_ids,
         })
     }
+}
+
+/// The head of a request to send again, and the credentials it now carries.
+#[derive(PartialEq, Eq)]
+struct RenewedHead {
+    head: String,
+    credential_ids: std::collections::BTreeSet<String>,
 }
 
 /// Who a request is being sent to, once policy has had its say.
@@ -167,7 +178,7 @@ impl Resend {
 struct RequestTarget<'a> {
     match_host: &'a str,
     injections: &'a [CredentialInjection],
-    placeholders: &'a [(String, String)],
+    placeholders: &'a [UriPlaceholder],
     http_rules: &'a [HttpRule],
 }
 
@@ -189,7 +200,7 @@ struct LlmDestination {
     redirect: Box<crate::llm::Redirect>,
     authority: String,
     injections: Vec<CredentialInjection>,
-    placeholders: Vec<(String, String)>,
+    placeholders: Vec<UriPlaceholder>,
     http_rules: Vec<HttpRule>,
 }
 
@@ -415,15 +426,20 @@ async fn answer_failed_dial<C>(
     let head = format!("{} {} HTTP/1.1", meta.method, meta.path);
     let (response, audit) =
         crate::proxy::dial_failure_response(ctx.state.block_label(), error, ctx.match_host, &head);
-    // The request's own record carries the failure when there is one; it has
-    // gone already when an `llm` route redirected the request.
-    let recorded = audit == crate::proxy::DialAudit::Error(502)
-        && meta
+    // The request's own record carries the failure when there is one.
+    let unsent = match &audit {
+        crate::proxy::DialAudit::Error(502) => meta
             .audit
-            .failed(502, crate::proxy::failed_dial_metadata(error));
-    if !recorded {
-        meta.audit.discard();
-        crate::proxy::audit_failed_dial(ctx.state, ctx.match_host, audit, error, ctx.actor);
+            .failed(502, crate::proxy::failed_dial_metadata(error)),
+        crate::proxy::DialAudit::Refused(refusal) => Err(meta.audit.refused(refusal.metadata())),
+        crate::proxy::DialAudit::Error(_) => Err(meta.audit.refused(Default::default())),
+    };
+    match unsent {
+        Ok(()) => {}
+        Err(Some(event)) => crate::proxy::send_own_record(ctx.state, event),
+        Err(None) => {
+            crate::proxy::audit_failed_dial(ctx.state, ctx.match_host, audit, error, ctx.actor)
+        }
     }
     tls_client.write_all(&response).await.ok();
     tls_client.shutdown().await.ok();
@@ -449,17 +465,19 @@ where
         let reason = crate::blocked::BlockReason::UpstreamPolicy;
         // Audited by the request it refused, as a refused `CONNECT` is once its
         // tunnel is answered.
-        meta.audit.discard();
-        crate::proxy::emit_refused_https(
-            ctx.state,
-            target,
-            &reason,
-            Some(&crate::blocked::SeenRequest::new(
-                meta.shown.method(),
-                meta.shown.path(),
-            )),
-            ctx.actor,
-        );
+        match meta.audit.refused(Default::default()) {
+            Some(event) => crate::proxy::send_own_record(ctx.state, event),
+            None => crate::proxy::emit_refused_https(
+                ctx.state,
+                target,
+                &reason,
+                Some(&crate::blocked::SeenRequest::new(
+                    meta.shown.method(),
+                    meta.shown.path(),
+                )),
+                ctx.actor,
+            ),
+        }
         crate::blocked::response(
             ctx.state.block_label(),
             reason,
@@ -468,16 +486,19 @@ where
             &meta.path,
         )
     } else {
-        // The request's own record carries the failure when there is one; it
-        // has gone already when an `llm` route redirected the request.
+        // The request's own record carries the failure when there is one.
         let status = crate::proxy::tunnel_failure_status(error.as_ref());
         let metadata = if status == 502 {
             crate::proxy::failed_dial_metadata(error.as_ref())
         } else {
             serde_json::Map::new()
         };
-        if !meta.audit.failed(status, metadata) {
-            crate::proxy::audit_failed_tunnel(ctx.state, target, error.as_ref(), ctx.actor);
+        match meta.audit.failed(status, metadata) {
+            Ok(()) => {}
+            Err(Some(event)) => crate::proxy::send_own_record(ctx.state, event),
+            Err(None) => {
+                crate::proxy::audit_failed_tunnel(ctx.state, target, error.as_ref(), ctx.actor)
+            }
         }
         crate::proxy::dial_failure_response(ctx.state.block_label(), error.as_ref(), target, "").0
     };
@@ -600,6 +621,11 @@ async fn write_request_head_and_body<U>(
 where
     U: AsyncWrite + Unpin,
 {
+    // A translated answer is the proxy's own rendering of the backend's, so the
+    // record of a redirected request does not wait for it.
+    if meta.redirect.is_some() {
+        meta.audit.sent();
+    }
     tls_upstream.write_all(head.as_bytes()).await?;
     tls_upstream.write_all(b"\r\n\r\n").await?;
     if let Some(body) = &meta.buffered_body {
@@ -691,9 +717,9 @@ where
     U: AsyncRead + AsyncWrite + Unpin + Send,
     D: AsyncFnOnce(&mut C) -> Result<U, Box<dyn std::error::Error + Send + Sync>>,
 {
-    let head = match relay(&mut tls_client, &mut tls_upstream, meta, Some(state)).await? {
+    let renewed = match relay(&mut tls_client, &mut tls_upstream, meta, Some(state)).await? {
         Relayed::Over(denial) => return Ok(denial),
-        Relayed::Renewed(head) => head,
+        Relayed::Renewed(renewed) => renewed,
     };
     drop(tls_upstream);
     meta.audit.resent_after_renewal();
@@ -703,7 +729,8 @@ where
         "origin refused a credential renewed in flight — sending the request once more"
     );
     let mut tls_upstream = dial(&mut tls_client).await?;
-    write_request_head_and_body(&mut tls_upstream, &head, meta).await?;
+    meta.audit.also_carries(renewed.credential_ids);
+    write_request_head_and_body(&mut tls_upstream, &renewed.head, meta).await?;
     match relay(&mut tls_client, &mut tls_upstream, meta, None).await? {
         Relayed::Over(denial) => Ok(denial),
         Relayed::Renewed(_) => Ok(None),
@@ -717,7 +744,7 @@ enum Relayed {
     Over(Option<String>),
     /// The answer was a `401` to a renewed credential, and nothing of it was
     /// relayed. This is the head to send again.
-    Renewed(String),
+    Renewed(RenewedHead),
 }
 
 /// One answer, relayed, or a pipe once upstream has switched protocols.
@@ -761,7 +788,7 @@ enum ResponseOutcome {
     Switched,
     /// Upstream refused a credential that has been renewed since, and nothing
     /// was relayed. The request goes again with this head.
-    Renewed(String),
+    Renewed(RenewedHead),
 }
 
 /// [`forward_response_renewing`] for a request that is never sent again.
@@ -1840,7 +1867,7 @@ where
     // After a credential_gate Allow we may need a fresher URI placeholder
     // map than the one captured in `ctx.placeholder_map`. None = use ctx
     // (the common path, no gate hit). Some(_) = post-Allow refresh.
-    let mut refreshed_uri_placeholders: Option<Vec<(String, String)>> = None;
+    let mut refreshed_uri_placeholders: Option<Vec<UriPlaceholder>> = None;
     let mut refreshed_injections: Option<Vec<CredentialInjection>> = None;
 
     // Credential gate: every registered placeholder still present in the
@@ -1961,7 +1988,7 @@ where
             return Err("credential gate denied".into());
         }
     }
-    let effective_uri_placeholders: &[(String, String)] = refreshed_uri_placeholders
+    let effective_uri_placeholders: &[UriPlaceholder] = refreshed_uri_placeholders
         .as_deref()
         .unwrap_or(target.placeholders);
     let modified = rewrite_uri_placeholders(&header_injected, effective_uri_placeholders);
@@ -2124,6 +2151,14 @@ where
             .await);
     }
 
+    // The signature strips the headers it replaces, whoever set them.
+    let carried: Vec<CredentialInjection> = effective_injections
+        .iter()
+        .filter(|inj| !(signed && crate::signing::is_sigv4_infra_header(&inj.header)))
+        .cloned()
+        .collect();
+    let mut credential_ids = credentials_sent(&head, &carried, effective_uri_placeholders);
+
     // Everything that went into this request is still in hand, so it can be
     // sent again if the credential it carries is renewed on the way. A signed
     // request is not: the head kept here is the one from before its signature.
@@ -2154,7 +2189,7 @@ where
     };
 
     let (modified, body_mode, signed_service) = if signed {
-        let (head, body_mode, service) = sign_request(
+        let (head, body_mode, service, credential_id) = sign_request(
             &mut tls_client,
             &facts,
             &modified,
@@ -2162,6 +2197,7 @@ where
             &mut buffered_body,
         )
         .await?;
+        credential_ids.insert(credential_id);
         (head, body_mode, Some(service))
     } else {
         (modified, body_mode, None)
@@ -2183,6 +2219,7 @@ where
                 .read()
                 .unwrap()
                 .redact_metadata(object);
+            record_credentials(object, credential_ids);
         }
         // A redirected request never reaches the host the action names, so the
         // record has to say where it went instead.
@@ -2203,17 +2240,13 @@ where
             "result": "success",
             "metadata": metadata,
         });
-        // The record waits for the origin's answer. A translated answer is the
-        // proxy's own rendering of the backend's, so that record goes now.
-        if destination.is_some() {
-            send_audit(tx, event, ctx.actor);
-        } else {
-            let mut event = event;
-            if let Some(object) = event.as_object_mut() {
-                ctx.actor.augment(object);
-            }
-            audit = crate::upstream_answer::PendingAudit::new(tx.clone(), event);
+        // The record waits for the origin's answer, or for the failure to reach
+        // it. That of a redirected request goes once the backend is dialled.
+        let mut event = event;
+        if let Some(object) = event.as_object_mut() {
+            ctx.actor.augment(object);
         }
+        audit = crate::upstream_answer::PendingAudit::new(tx.clone(), event);
     }
 
     // A compressed frame hides the operation, so the client's offer of one does
@@ -2245,8 +2278,9 @@ where
 /// Re-sign a request the pipeline has decided to forward, with the real key its
 /// placeholder signature stands for.
 ///
-/// Returns the signed head, the framing the relay still has to forward, and the
-/// AWS service the request was signed for. A body the signature covers is read
+/// Returns the signed head, the framing the relay still has to forward, the AWS
+/// service the request was signed for, and the id of the credential that signed
+/// it. A body the signature covers is read
 /// here when no earlier step read it, and replayed from `buffered_body`.
 async fn sign_request<C>(
     tls_client: &mut C,
@@ -2254,7 +2288,7 @@ async fn sign_request<C>(
     head: &str,
     body_mode: BodyFraming,
     buffered_body: &mut Option<Vec<u8>>,
-) -> Result<(String, BodyFraming, String), Box<dyn std::error::Error + Send + Sync>>
+) -> Result<(String, BodyFraming, String, String), Box<dyn std::error::Error + Send + Sync>>
 where
     C: AsyncRead + AsyncWrite + Unpin,
 {
@@ -2289,7 +2323,12 @@ where
     };
     let body = buffered_body.as_deref().unwrap_or_default();
     match signature.sign(&head, body) {
-        Ok(signed) => Ok((signed, body_mode, signature.service().to_string())),
+        Ok(signed) => Ok((
+            signed,
+            body_mode,
+            signature.service().to_string(),
+            signature.credential_id().to_string(),
+        )),
         Err(refusal) => Err(facts.refuse_signing(tls_client, refusal).await),
     }
 }
@@ -2603,7 +2642,7 @@ fn carries_the_fill(header_block: &str, inj: &CredentialInjection) -> bool {
 /// (see `CredentialInjection` in `policy_schema.rs`): the agent embeds the
 /// placeholder in a URL, the MITM proxy swaps it for the real secret just
 /// before forwarding upstream.
-pub(crate) fn rewrite_uri_placeholders(head: &str, placeholders: &[(String, String)]) -> String {
+pub(crate) fn rewrite_uri_placeholders(head: &str, placeholders: &[UriPlaceholder]) -> String {
     if placeholders.is_empty() {
         return head.to_string();
     }
@@ -2611,13 +2650,72 @@ pub(crate) fn rewrite_uri_placeholders(head: &str, placeholders: &[(String, Stri
         return head.to_string();
     };
     let (line, rest) = head.split_at(line_end);
+    format!("{}{rest}", fill_request_line(line, placeholders).0)
+}
+
+/// `line` with every placeholder of `placeholders` replaced, and each of them
+/// that it carried.
+fn fill_request_line<'a>(
+    line: &str,
+    placeholders: &'a [UriPlaceholder],
+) -> (String, Vec<&'a UriPlaceholder>) {
     let mut rewritten = line.to_string();
-    for (placeholder, value) in placeholders {
-        if rewritten.contains(placeholder.as_str()) {
-            rewritten = rewritten.replace(placeholder.as_str(), value);
+    let mut carried = Vec::new();
+    for uri in placeholders {
+        if rewritten.contains(uri.placeholder.as_str()) {
+            rewritten = rewritten.replace(uri.placeholder.as_str(), &uri.value);
+            carried.push(uri);
         }
     }
-    format!("{rewritten}{rest}")
+    (rewritten, carried)
+}
+
+/// The id of each credential whose value [`inject_headers`] and
+/// [`rewrite_uri_placeholders`] put into the request with this head, once each
+/// and sorted: what its audit event names in `metadata.credential_ids`.
+pub(crate) fn credentials_sent(
+    head: &str,
+    injections: &[CredentialInjection],
+    placeholders: &[UriPlaceholder],
+) -> std::collections::BTreeSet<String> {
+    let line = head.split("\r\n").next().unwrap_or(head);
+    let matching = matching_injections(head, injections);
+    // A header that one injection sets replaces the line another would fill.
+    let is_set = |header: &str| {
+        (matching.iter())
+            .any(|inj| inj.placeholder.is_none() && inj.header.eq_ignore_ascii_case(header))
+    };
+    let fills_body = crate::body_field::is_urlencoded(head);
+    let in_headers = (matching.iter())
+        .filter(|inj| {
+            inj.placeholder.is_none() || !is_set(&inj.header) || (fills_body && inj.body.is_some())
+        })
+        .map(|injection| injection.credential_id.clone());
+    let in_line = fill_request_line(line, placeholders)
+        .1
+        .into_iter()
+        .map(|uri| uri.credential_id.clone());
+    in_headers.chain(in_line).collect()
+}
+
+/// Name in `metadata` the credentials whose values the request carries, never a
+/// value, with those it names already; nothing for a request that carries none.
+pub(crate) fn record_credentials(
+    metadata: &mut serde_json::Map<String, serde_json::Value>,
+    mut credential_ids: std::collections::BTreeSet<String>,
+) {
+    let named = metadata.get(crate::upstream_answer::CREDENTIAL_IDS);
+    let named = named.and_then(serde_json::Value::as_array);
+    credential_ids.extend(
+        named
+            .into_iter()
+            .flatten()
+            .filter_map(|id| id.as_str().map(str::to_string)),
+    );
+    if !credential_ids.is_empty() {
+        let ids = Vec::from_iter(credential_ids);
+        metadata.insert(crate::upstream_answer::CREDENTIAL_IDS.into(), ids.into());
+    }
 }
 
 /// Connect a fresh TLS session to `target_host` over the given TCP stream.
@@ -2634,7 +2732,7 @@ pub(crate) async fn connect_upstream_tls_public(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proxy::CredentialInjection;
+    use crate::proxy::tests::uri_placeholder;
     use std::time::Duration;
 
     #[test]
@@ -2800,12 +2898,12 @@ mod tests {
         {
             let mut idx = state.placeholder_index.write().unwrap();
             idx.insert(
-                "ghp_LNSPLACEHOLDER0000000000000000000000".into(),
-                "github".into(),
+                "ghp_LNSPLACEHOLDER0000000000000000000000".to_string(),
+                "github".to_string(),
             );
             idx.insert(
-                "sk-LNSPLACEHOLDER000000000000000000000000".into(),
-                "openai".into(),
+                "sk-LNSPLACEHOLDER000000000000000000000000".to_string(),
+                "openai".to_string(),
             );
         }
         let header_block = "POST /multi HTTP/1.1\r\nHost: api.example.com\r\n\
@@ -2833,7 +2931,7 @@ mod tests {
             format!("GET /bot{placeholder}/sendMessage HTTP/1.1\r\nHost: api.telegram.org\r\n\r\n");
 
         // Armed: `collect_uri_placeholders` would return this pair for the host.
-        let armed = [(placeholder.to_string(), "tg_real_secret".to_string())];
+        let armed = [uri_placeholder(placeholder, "tg_real_secret")];
         let header_injected = inject_headers(&header_block, &[]);
         let pre_scan = rewrite_uri_placeholders(&header_injected, &armed);
         assert!(
@@ -2856,6 +2954,7 @@ mod tests {
         let headers =
             "GET /api HTTP/1.1\r\nHost: api.github.com\r\nAuthorization: old\r\nAccept: */*";
         let injections = vec![CredentialInjection {
+            credential_id: "some-credential".into(),
             placeholder: None,
             header: "Authorization".to_string(),
             value: "token ghp_new".to_string(),
@@ -2873,6 +2972,7 @@ mod tests {
     fn inject_headers_adds_new() {
         let headers = "GET /api HTTP/1.1\r\nHost: api.github.com";
         let injections = vec![CredentialInjection {
+            credential_id: "some-credential".into(),
             placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer sk-xxx".to_string(),
@@ -2888,6 +2988,7 @@ mod tests {
     fn inject_headers_sanitizes_crlf() {
         let headers = "GET / HTTP/1.1\r\nHost: evil.com";
         let injections = vec![CredentialInjection {
+            credential_id: "some-credential".into(),
             placeholder: None,
             header: "Authorization".to_string(),
             value: "token abc\r\nEvil: injected".to_string(),
@@ -2913,6 +3014,7 @@ mod tests {
         let headers = "POST /v1/chat HTTP/1.1\r\nHost: api.openai.com";
         let injections = vec![
             CredentialInjection {
+                credential_id: "some-credential".into(),
                 placeholder: None,
                 header: "Authorization".to_string(),
                 value: "Bearer sk-test".to_string(),
@@ -2920,6 +3022,7 @@ mod tests {
                 rules: vec![],
             },
             CredentialInjection {
+                credential_id: "some-credential".into(),
                 placeholder: None,
                 header: "X-Custom".to_string(),
                 value: "custom-value".to_string(),
@@ -2940,6 +3043,7 @@ mod tests {
         let headers = "GET /v1/clusters/abc/proxy/api HTTP/1.1\r\nHost: lens.example.com\r\nAuthorization: Bearer lnsc_token";
         // This injection only applies to /v1/projects/*/llm/** paths
         let injections = vec![CredentialInjection {
+            credential_id: "some-credential".into(),
             placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer sandbox_token".to_string(),
@@ -2963,6 +3067,7 @@ mod tests {
             "POST /v1/projects/123/llm/bedrock/us-east-1/invoke HTTP/1.1\r\nHost: lens.example.com";
         // This injection only applies to /v1/projects/*/llm/* paths
         let injections = vec![CredentialInjection {
+            credential_id: "some-credential".into(),
             placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer sandbox_token".to_string(),
@@ -2984,6 +3089,7 @@ mod tests {
         // Global LLM endpoint (auto-resolve project)
         let headers = "POST /v1/llm/bedrock/us-east-1/invoke HTTP/1.1\r\nHost: lens.example.com";
         let injections = vec![CredentialInjection {
+            credential_id: "some-credential".into(),
             placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer sandbox_token".to_string(),
@@ -3011,6 +3117,7 @@ mod tests {
         // Kubernetes proxy endpoint - should NOT get sandbox token
         let headers = "GET /v1/clusters/abc/proxy/api/v1/nodes HTTP/1.1\r\nHost: lens.example.com\r\nAuthorization: Bearer lnsc_cluster_token";
         let injections = vec![CredentialInjection {
+            credential_id: "some-credential".into(),
             placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer sandbox_token".to_string(),
@@ -3039,6 +3146,7 @@ mod tests {
         // Exact-path rule must still match when the request carries a query string.
         let headers = "GET /repos/foo?admin=true HTTP/1.1\r\nHost: api.github.com";
         let injections = vec![CredentialInjection {
+            credential_id: "some-credential".into(),
             placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer ghp_token".to_string(),
@@ -3063,6 +3171,7 @@ mod tests {
         // credentials on `/admin/secret`. Normalization resolves `..` first.
         let headers = "GET /repos/foo/../../admin/secret HTTP/1.1\r\nHost: api.github.com";
         let injections = vec![CredentialInjection {
+            credential_id: "some-credential".into(),
             placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer ghp_token".to_string(),
@@ -3083,6 +3192,7 @@ mod tests {
     fn inject_headers_case_insensitive_replace() {
         let headers = "GET / HTTP/1.1\r\nauthorization: old-value";
         let injections = vec![CredentialInjection {
+            credential_id: "some-credential".into(),
             placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer new-value".to_string(),
@@ -3105,7 +3215,7 @@ mod tests {
     #[test]
     fn rewrite_uri_placeholders_replaces_in_request_line() {
         let head = "GET /bot__lens_cred:tg__/sendMessage HTTP/1.1\r\nHost: api.telegram.org";
-        let placeholders = vec![("__lens_cred:tg__".to_string(), "123:ABC".to_string())];
+        let placeholders = vec![uri_placeholder("__lens_cred:tg__", "123:ABC")];
         let result = rewrite_uri_placeholders(head, &placeholders);
         assert!(
             result.starts_with("GET /bot123:ABC/sendMessage HTTP/1.1\r\n"),
@@ -3121,10 +3231,7 @@ mod tests {
     fn rewrite_uri_placeholders_does_not_touch_headers() {
         // Placeholder lives only in a header value — must pass through unchanged.
         let head = "GET /api HTTP/1.1\r\nHost: api.example.com\r\nX-Echo: __lens_cred:secret__";
-        let placeholders = vec![(
-            "__lens_cred:secret__".to_string(),
-            "REAL-SECRET".to_string(),
-        )];
+        let placeholders = vec![uri_placeholder("__lens_cred:secret__", "REAL-SECRET")];
         let result = rewrite_uri_placeholders(head, &placeholders);
         assert!(
             result.contains("X-Echo: __lens_cred:secret__"),
@@ -3139,7 +3246,7 @@ mod tests {
     #[test]
     fn rewrite_uri_placeholders_only_request_line_when_both_present() {
         let head = "GET /__lens_cred:t__ HTTP/1.1\r\nX-Echo: __lens_cred:t__";
-        let placeholders = vec![("__lens_cred:t__".to_string(), "VAL".to_string())];
+        let placeholders = vec![uri_placeholder("__lens_cred:t__", "VAL")];
         let result = rewrite_uri_placeholders(head, &placeholders);
         assert!(
             result.starts_with("GET /VAL HTTP/1.1\r\n"),
@@ -3161,7 +3268,7 @@ mod tests {
     #[test]
     fn rewrite_uri_placeholders_no_match_passes_through() {
         let head = "GET /api HTTP/1.1\r\nHost: x";
-        let placeholders = vec![("__lens_cred:t__".to_string(), "VAL".to_string())];
+        let placeholders = vec![uri_placeholder("__lens_cred:t__", "VAL")];
         let result = rewrite_uri_placeholders(head, &placeholders);
         assert_eq!(result, head);
     }
@@ -3170,7 +3277,7 @@ mod tests {
     fn rewrite_uri_placeholders_no_crlf_passes_through() {
         // No CRLF means no recognizable request line; do not attempt rewrite.
         let head = "garbage __lens_cred:t__ no-newline";
-        let placeholders = vec![("__lens_cred:t__".to_string(), "VAL".to_string())];
+        let placeholders = vec![uri_placeholder("__lens_cred:t__", "VAL")];
         let result = rewrite_uri_placeholders(head, &placeholders);
         assert_eq!(result, head);
     }
@@ -3179,8 +3286,8 @@ mod tests {
     fn rewrite_uri_placeholders_multiple_in_request_line() {
         let head = "GET /__lens_cred:a__/__lens_cred:b__ HTTP/1.1\r\nHost: x";
         let placeholders = vec![
-            ("__lens_cred:a__".to_string(), "AAA".to_string()),
-            ("__lens_cred:b__".to_string(), "BBB".to_string()),
+            uri_placeholder("__lens_cred:a__", "AAA"),
+            uri_placeholder("__lens_cred:b__", "BBB"),
         ];
         let result = rewrite_uri_placeholders(head, &placeholders);
         assert!(result.starts_with("GET /AAA/BBB HTTP/1.1\r\n"), "{result}");
@@ -3225,6 +3332,10 @@ mod tests {
     #[path = "audited_path_tests.rs"]
     mod audited_path;
 
+    /// The credentials that the audit event of a request names.
+    #[path = "credential_use_tests.rs"]
+    mod credential_use;
+
     /// Filling a placeholder in the `Authorization` header, and leaving every other request alone.
     #[path = "authorization_fill_tests.rs"]
     mod authorization_fill;
@@ -3242,7 +3353,7 @@ mod tests {
 
     async fn run_mitm_harness_with_placeholders(
         injections: Vec<CredentialInjection>,
-        placeholder_map: Vec<(String, String)>,
+        placeholder_map: Vec<UriPlaceholder>,
         request: &'static [u8],
         is_tunnel: bool,
     ) -> (String, String, Vec<serde_json::Value>) {
@@ -3261,12 +3372,12 @@ mod tests {
     async fn run_mitm_harness_full(
         injections: Vec<CredentialInjection>,
         http_rules: Vec<HttpRule>,
-        placeholder_map: Vec<(String, String)>,
+        placeholder_map: Vec<UriPlaceholder>,
         request: &'static [u8],
         is_tunnel: bool,
     ) -> (String, String, Vec<serde_json::Value>) {
         let (state, audit_rx) = crate::proxy::tests::test_state();
-        for (placeholder, _) in &placeholder_map {
+        for UriPlaceholder { placeholder, .. } in &placeholder_map {
             state.granted_placeholders.write().unwrap().grant(
                 placeholder,
                 "uri",
@@ -3294,7 +3405,7 @@ mod tests {
     struct HarnessPolicy {
         injections: Vec<CredentialInjection>,
         http_rules: Vec<HttpRule>,
-        placeholder_map: Vec<(String, String)>,
+        placeholder_map: Vec<UriPlaceholder>,
     }
 
     /// As [`run_mitm_harness_full`], against a proxy state, host and request
@@ -3474,6 +3585,7 @@ mod tests {
     async fn mitm_tunnel_injects_and_replaces_header() {
         let (headers, response, audits) = run_mitm_harness(
             vec![CredentialInjection {
+                credential_id: "some-credential".into(),
                 placeholder: None,
                 header: "x-api-key".to_string(),
                 value: "secret-injected-key".to_string(),
@@ -3500,6 +3612,7 @@ mod tests {
     async fn mitm_direct_sets_tunnel_false_in_audit() {
         let (_headers, _response, audits) = run_mitm_harness(
             vec![CredentialInjection {
+                credential_id: "some-credential".into(),
                 placeholder: None,
                 header: "Authorization".to_string(),
                 value: "Bearer sk-test".to_string(),
@@ -3520,6 +3633,7 @@ mod tests {
         let (headers, _response, _audits) = run_mitm_harness(
             vec![
                 CredentialInjection {
+                    credential_id: "some-credential".into(),
                     placeholder: None,
                     header: "x-api-key".to_string(),
                     value: "key-123".to_string(),
@@ -3527,6 +3641,7 @@ mod tests {
                     rules: vec![],
                 },
                 CredentialInjection {
+                    credential_id: "some-credential".into(),
                     placeholder: None,
                     header: "Authorization".to_string(),
                     value: "Bearer token-456".to_string(),
@@ -3553,6 +3668,7 @@ mod tests {
 
     fn slack_injection(rules: Vec<crate::policy_schema::HttpRequestMatch>) -> CredentialInjection {
         CredentialInjection {
+            credential_id: "some-credential".into(),
             placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer xoxb-real".to_string(),
@@ -4432,10 +4548,7 @@ mod tests {
         let (_headers, response, audits) = run_mitm_harness_full(
             vec![],
             vec![],
-            vec![(
-                "__lens_cred:tg__".to_string(),
-                "evil/../../admin".to_string(),
-            )],
+            vec![uri_placeholder("__lens_cred:tg__", "evil/../../admin")],
             b"GET /bot/__lens_cred:tg__/sendMessage HTTP/1.1\r\nHost: api.telegram.org\r\n\r\n",
             false,
         )
@@ -4489,6 +4602,7 @@ mod tests {
         }];
         let (headers, response, _audits) = run_mitm_harness_with_rules(
             vec![CredentialInjection {
+                credential_id: "some-credential".into(),
                 placeholder: None,
                 header: "Authorization".to_string(),
                 value: "Bearer my-token".to_string(),
@@ -4512,10 +4626,7 @@ mod tests {
     async fn mitm_placeholder_rewrites_uri() {
         let (headers, response, _audits) = run_mitm_harness_with_placeholders(
             vec![],
-            vec![(
-                "__lens_cred:telegram-bot-token__".to_string(),
-                "123456:ABC-DEF".to_string(),
-            )],
+            vec![uri_placeholder("__lens_cred:telegram-bot-token__", "123456:ABC-DEF")],
             b"GET /bot__lens_cred:telegram-bot-token__/sendMessage HTTP/1.1\r\nHost: api.telegram.org\r\n\r\n",
             false,
         )
@@ -4536,9 +4647,9 @@ mod tests {
     async fn mitm_placeholder_no_rewrite_when_absent() {
         let (headers, response, _audits) = run_mitm_harness_with_placeholders(
             vec![],
-            vec![(
-                "__lens_cred:telegram-bot-token__".to_string(),
-                "123456:ABC-DEF".to_string(),
+            vec![uri_placeholder(
+                "__lens_cred:telegram-bot-token__",
+                "123456:ABC-DEF",
             )],
             b"GET /api/v1/chat HTTP/1.1\r\nHost: api.openai.com\r\n\r\n",
             false,
@@ -4564,10 +4675,7 @@ mod tests {
         // happens to set.
         let (headers, response, _audits) = run_mitm_harness_with_placeholders(
             vec![],
-            vec![(
-                "__lens_cred:telegram-bot-token__".to_string(),
-                "123456:ABC-DEF".to_string(),
-            )],
+            vec![uri_placeholder("__lens_cred:telegram-bot-token__", "123456:ABC-DEF")],
             b"GET /api/v1/chat HTTP/1.1\r\nHost: api.example.com\r\nX-Echo: __lens_cred:telegram-bot-token__\r\n\r\n",
             false,
         )
@@ -4590,10 +4698,7 @@ mod tests {
         // only the URI occurrence gets rewritten.
         let (headers, response, _audits) = run_mitm_harness_with_placeholders(
             vec![],
-            vec![(
-                "__lens_cred:telegram-bot-token__".to_string(),
-                "123456:ABC-DEF".to_string(),
-            )],
+            vec![uri_placeholder("__lens_cred:telegram-bot-token__", "123456:ABC-DEF")],
             b"GET /bot__lens_cred:telegram-bot-token__/sendMessage HTTP/1.1\r\nHost: api.telegram.org\r\nX-Echo: __lens_cred:telegram-bot-token__\r\n\r\n",
             false,
         )
@@ -4643,7 +4748,7 @@ mod tests {
             mcp: None,
             ..Default::default()
         }];
-        let placeholders = vec![("__lens_cred:tg__".to_string(), "123456:ABC-DEF".to_string())];
+        let placeholders = vec![uri_placeholder("__lens_cred:tg__", "123456:ABC-DEF")];
         let (headers, response, _audits) = run_mitm_harness_full(
             vec![],
             rules,
@@ -4672,10 +4777,7 @@ mod tests {
             mcp: None,
             ..Default::default()
         }];
-        let placeholders = vec![(
-            "__lens_cred:tg__".to_string(),
-            "evil/../../admin".to_string(),
-        )];
+        let placeholders = vec![uri_placeholder("__lens_cred:tg__", "evil/../../admin")];
         let (_headers, _response, audits) = run_mitm_harness_full(
             vec![],
             rules,
@@ -5197,7 +5299,7 @@ mod tests {
         let (upstream_saw, response, audits) = run_mitm_harness_full(
             vec![],
             rules,
-            vec![(placeholder.to_string(), "real-token".to_string())],
+            vec![uri_placeholder(placeholder, "real-token")],
             request,
             true,
         )
@@ -5254,7 +5356,7 @@ mod tests {
         let (upstream_saw, response, audits) = run_mitm_harness_full(
             vec![],
             rules,
-            vec![(placeholder.to_string(), "real-token".to_string())],
+            vec![uri_placeholder(placeholder, "real-token")],
             request,
             true,
         )
@@ -5309,7 +5411,7 @@ mod tests {
         let (_upstream_saw, response, audits) = run_mitm_harness_full(
             vec![],
             rules,
-            vec![(placeholder.to_string(), "real-token".to_string())],
+            vec![uri_placeholder(placeholder, "real-token")],
             request,
             true,
         )
@@ -6039,7 +6141,7 @@ mod tests {
         let (upstream_saw, response, audits) = run_mitm_harness_full(
             vec![],
             rules,
-            vec![(placeholder.to_string(), "real-token".to_string())],
+            vec![uri_placeholder(placeholder, "real-token")],
             request,
             true,
         )
@@ -6425,6 +6527,7 @@ mod tests {
     fn inject_headers_still_injects_credentials_for_upgrade_request() {
         let headers = "GET /ws HTTP/1.1\r\nHost: api.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n";
         let injections = vec![CredentialInjection {
+            credential_id: "some-credential".into(),
             placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer token-xyz".to_string(),
@@ -6879,6 +6982,7 @@ mod tests {
             HostResponse::ArmAndAllow {
                 domain: "test.example.com".to_string(),
                 injection: CredentialInjection {
+                    credential_id: "some-credential".into(),
                     placeholder: None,
                     header: "Authorization".to_string(),
                     value: "Bearer real-secret".to_string(),
@@ -6935,6 +7039,7 @@ mod tests {
             HostResponse::ArmAndAllow {
                 domain: "*.example.com".to_string(),
                 injection: CredentialInjection {
+                    credential_id: "some-credential".into(),
                     placeholder: None,
                     header: "Authorization".to_string(),
                     value: "Bearer real-secret".to_string(),
@@ -6979,6 +7084,7 @@ mod tests {
             HostResponse::ArmAndAllow {
                 domain: "test.example.com:8443".to_string(),
                 injection: CredentialInjection {
+                    credential_id: "some-credential".into(),
                     placeholder: None,
                     header: "Authorization".to_string(),
                     value: "Bearer real-secret".to_string(),
@@ -7119,7 +7225,7 @@ mod tests {
                         .unwrap()
                         .insert(
                             "test.example.com".to_string(),
-                            vec![(placeholder.to_string(), "123:REAL-TOKEN".to_string())],
+                            vec![uri_placeholder(placeholder, "123:REAL-TOKEN")],
                         );
                     crate::gate::resolve_credential_pending(
                         &state_for_host,
@@ -7274,6 +7380,7 @@ mod tests {
                     let cred = v["credentialId"].as_str().unwrap().to_string();
                     let injection = if cred == "github" {
                         CredentialInjection {
+                            credential_id: "some-credential".into(),
                             placeholder: None,
                             header: "Authorization".into(),
                             value: "Bearer real-github".into(),
@@ -7282,6 +7389,7 @@ mod tests {
                         }
                     } else {
                         CredentialInjection {
+                            credential_id: "some-credential".into(),
                             placeholder: None,
                             header: "X-OpenAI-Key".into(),
                             value: "real-openai".into(),

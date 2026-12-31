@@ -206,6 +206,7 @@ async fn run_on(
     state.credential_injections.write().unwrap().insert(
         BACKEND_HOST.to_string(),
         vec![CredentialInjection {
+            credential_id: "some-credential".into(),
             placeholder: None,
             header: "Authorization".to_string(),
             value: "Bearer real-vllm-key".to_string(),
@@ -272,6 +273,7 @@ async fn run_on(
     let test_actor = crate::peer_process::ActorContext::resolve("10.0.0.5:44000".parse().unwrap());
     // The credential the sandbox holds for the API it thinks it is calling.
     let front_injections = vec![CredentialInjection {
+        credential_id: "some-credential".into(),
         placeholder: None,
         header: "x-api-key".to_string(),
         value: "sk-ant-sandbox-key".to_string(),
@@ -461,6 +463,10 @@ async fn the_audit_record_says_where_the_request_went() {
     assert_eq!(event["host"], FRONT_HOST);
     assert_eq!(event["metadata"]["llm_backend"], "vllm.internal:443");
     assert_eq!(event["metadata"]["llm_model"], "qwen3-coder-30b");
+    assert_eq!(
+        event["metadata"]["credential_ids"],
+        serde_json::json!(["some-credential"])
+    );
 }
 
 #[tokio::test]

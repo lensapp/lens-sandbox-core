@@ -18,6 +18,13 @@
 
 use std::sync::Mutex;
 
+/// The field of a request's audit `metadata` that names each credential whose
+/// value the origin was sent, by the id its policy gives it. A value never
+/// shows; a request that carried none has no such field.
+pub(crate) const CREDENTIAL_IDS: &str = "credential_ids";
+
+const RESENT_AFTER_RENEWAL: &str = "resent_after_renewal";
+
 use tokio::sync::mpsc::UnboundedSender;
 
 /// The most of a refusal's body the proxy keeps to read its error code. A
@@ -56,15 +63,34 @@ impl PendingAudit {
         }
     }
 
-    /// Record that the request was sent once more, with a renewed credential.
+    /// Record that the request is sent once more, with a renewed credential.
     pub(crate) fn resent_after_renewal(&self) {
+        self.with_metadata(|metadata| {
+            metadata.insert(RESENT_AFTER_RENEWAL.into(), true.into());
+        });
+    }
+
+    /// Name `credential_ids`, which the request carries now that it is sent
+    /// again, beside what it carried the first time.
+    pub(crate) fn also_carries(&self, credential_ids: std::collections::BTreeSet<String>) {
+        self.with_metadata(|metadata| crate::mitm::record_credentials(metadata, credential_ids));
+    }
+
+    fn with_metadata(&self, change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) {
         if let Some(held) = self.lock().as_mut()
             && let Some(metadata) = held
                 .event
                 .get_mut("metadata")
                 .and_then(serde_json::Value::as_object_mut)
         {
-            metadata.insert("resent_after_renewal".into(), true.into());
+            change(metadata);
+        }
+    }
+
+    /// Send the record without waiting for an answer: the request goes out now.
+    pub(crate) fn sent(&self) {
+        if let Some(held) = self.lock().take() {
+            let _ = held.tx.send(held.event.to_string());
         }
     }
 
@@ -83,16 +109,18 @@ impl PendingAudit {
     }
 
     /// Send the record as a request that reached no origin: an `error` with
-    /// the proxy's own `status`, and `metadata` added to what it carries.
-    /// Returns whether a record was sent: there may be none, and the audit
-    /// channel it was made for may have closed since.
+    /// the proxy's own `status`, and `metadata` added to what it carries. It
+    /// names no credential, unless the request was sent once before.
+    /// When the audit channel it was made for has closed since, the record comes
+    /// back in `Err` for the caller to send on the current one, or nothing when
+    /// there was no record.
     pub(crate) fn failed(
         &self,
         status: u16,
         metadata: serde_json::Map<String, serde_json::Value>,
-    ) -> bool {
+    ) -> Result<(), Option<serde_json::Value>> {
         let Some(mut held) = self.lock().take() else {
-            return false;
+            return Err(None);
         };
         if let Some(event) = held.event.as_object_mut() {
             event.insert("result".into(), "error".into());
@@ -101,18 +129,38 @@ impl PendingAudit {
                 .get_mut("metadata")
                 .and_then(serde_json::Value::as_object_mut)
             {
-                Some(existing) => existing.extend(metadata),
+                Some(existing) => {
+                    if !existing.contains_key(RESENT_AFTER_RENEWAL) {
+                        existing.remove(CREDENTIAL_IDS);
+                    }
+                    existing.extend(metadata);
+                }
                 None => {
                     event.insert("metadata".into(), metadata.into());
                 }
             }
         }
-        held.tx.send(held.event.to_string()).is_ok()
+        (held.tx.send(held.event.to_string())).map_err(|_| Some(held.event))
     }
 
-    /// Drop the record unsent: the request is audited by another record.
-    pub(crate) fn discard(&self) {
-        self.lock().take();
+    /// End the record of a request that was refused before it reached its
+    /// origin, as `refusal` says. A request that was sent once before gives its
+    /// own record as the refusal, for the caller to send, because only that names
+    /// the credentials the origin was sent; every other request gives none, and
+    /// the caller audits the refusal alone.
+    pub(crate) fn refused(
+        &self,
+        refusal: serde_json::Map<String, serde_json::Value>,
+    ) -> Option<serde_json::Value> {
+        let mut event = self.lock().take()?.event;
+        let metadata = event.get_mut("metadata")?.as_object_mut()?;
+        if !metadata.contains_key(RESENT_AFTER_RENEWAL) {
+            return None;
+        }
+        metadata.extend(refusal);
+        event["result"] = "failure".into();
+        event["status_code"] = 403.into();
+        Some(event)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Held>> {
@@ -124,9 +172,7 @@ impl PendingAudit {
 
 impl Drop for PendingAudit {
     fn drop(&mut self) {
-        if let Some(held) = self.lock().take() {
-            let _ = held.tx.send(held.event.to_string());
-        }
+        self.sent();
     }
 }
 
@@ -202,7 +248,7 @@ mod tests {
         );
         let mut reason = serde_json::Map::new();
         reason.insert("reason".into(), "dial-failed".into());
-        assert!(audit.failed(502, reason));
+        assert!(audit.failed(502, reason).is_ok());
         drop(audit);
         let sent: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(
@@ -221,15 +267,69 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let audit = PendingAudit::new(tx, serde_json::json!({ "result": "success" }));
         drop(rx);
-        assert!(!audit.failed(502, serde_json::Map::new()));
+        assert!(audit.failed(502, serde_json::Map::new()).is_err());
+    }
+
+    fn carrying_a_credential() -> (PendingAudit, tokio::sync::mpsc::UnboundedReceiver<String>) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let event = serde_json::json!({"metadata": {"credential_ids": ["some-credential"]}});
+        (PendingAudit::new(tx, event), rx)
     }
 
     #[test]
-    fn a_discarded_record_is_never_sent() {
+    fn a_request_that_reached_no_origin_names_no_credential_unless_it_was_sent_before() {
+        for (resent, named) in [
+            (false, serde_json::Value::Null),
+            (true, serde_json::json!(["some-credential"])),
+        ] {
+            let (audit, mut rx) = carrying_a_credential();
+            if resent {
+                audit.resent_after_renewal();
+            }
+            audit.failed(502, serde_json::Map::new()).unwrap();
+            let sent: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+            assert_eq!(
+                sent["metadata"]["credential_ids"], named,
+                "resent: {resent}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_request_sent_again_names_the_credentials_of_both_times() {
+        let (audit, mut rx) = carrying_a_credential();
+        audit.resent_after_renewal();
+        audit.also_carries(["another".to_string()].into());
+        drop(audit);
+        let sent: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(
+            sent["metadata"]["credential_ids"],
+            serde_json::json!(["another", "some-credential"])
+        );
+    }
+
+    #[test]
+    fn a_refused_request_that_was_sent_once_before_is_audited_by_its_own_record() {
+        let (audit, mut rx) = carrying_a_credential();
+        audit.resent_after_renewal();
+        let reason = [("reason".to_string(), "policy-deny".into())];
+        let sent = audit.refused(reason.into_iter().collect()).unwrap();
+        assert_eq!(
+            sent["metadata"]["credential_ids"],
+            serde_json::json!(["some-credential"])
+        );
+        assert_eq!(sent["result"], "failure");
+        assert_eq!(sent["metadata"]["reason"], "policy-deny");
+        drop(audit);
+        assert!(rx.try_recv().is_err(), "the caller sends it");
+    }
+
+    #[test]
+    fn the_record_of_a_refused_request_that_was_never_sent_is_left_to_the_caller() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let audit = PendingAudit::new(tx, serde_json::json!({ "result": "success" }));
-        audit.discard();
-        assert!(!audit.failed(502, serde_json::Map::new()));
+        assert!(audit.refused(Default::default()).is_none());
+        assert!(audit.failed(502, serde_json::Map::new()).is_err());
         drop(audit);
         assert!(rx.try_recv().is_err());
     }

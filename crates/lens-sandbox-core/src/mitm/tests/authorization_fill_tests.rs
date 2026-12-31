@@ -11,6 +11,7 @@ fn fill(username: &str) -> Vec<CredentialInjection> {
     [format!("Bearer {LOGIN}"), basic(username, LOGIN)]
         .into_iter()
         .map(|value| CredentialInjection {
+            credential_id: "some-credential".into(),
             header: "Authorization".to_string(),
             value,
             body: None,
@@ -227,7 +228,7 @@ fn given_a_renewed_login_when_a_request_carried_the_placeholder_then_it_is_sent_
     let again = carried.renewed_head(&state).expect("sent again");
 
     assert_eq!(
-        authorizations(&again),
+        authorizations(&again.head),
         [basic("some-user", "lnshub_pat_renewed")]
     );
 }
@@ -319,6 +320,7 @@ fn a_header_placeholder_selects_one_of_two_connections() {
 #[test]
 fn custom_header_matching_does_not_decode_base64() {
     let injection = CredentialInjection {
+        credential_id: "some-credential".into(),
         header: "X-Api-Key".into(),
         value: LOGIN.into(),
         body: None,
